@@ -105,8 +105,10 @@ fn profile_of(name: &str) -> Option<Profile> {
         "g2" => Profile { width: 960, fps: 20, rate: 3000, crf: 22, threads: 2, sub: false, fast: false },
         // Luồng phụ Dahua thường 352x288 @ 7 fps nhưng có đầu ghi để 640x360 hay 704x576,
         // nên fps đặt 8–12 chứ không ép xuống 7: rẻ hơn nữa không đáng mà hình giật.
-        "g4" => Profile { width: 640, fps: 12, rate: 1200, crf: 27, threads: 2, sub: true, fast: true },
-        "g6" => Profile { width: 560, fps: 10, rate: 900, crf: 28, threads: 2, sub: true, fast: true },
+        // threads: 1 — đo trên i5-14400: 1 luồng rẻ hơn 2 luồng ~13 % mỗi phiên mà vẫn
+        // giữ speed=1.0x ở 640x360/12 fps; 2 luồng chỉ tổ tranh CPU giữa các ô.
+        "g4" => Profile { width: 640, fps: 12, rate: 1200, crf: 27, threads: 1, sub: true, fast: true },
+        "g6" => Profile { width: 560, fps: 10, rate: 900, crf: 28, threads: 1, sub: true, fast: true },
         "g8" => Profile { width: 448, fps: 10, rate: 900, crf: 28, threads: 1, sub: true, fast: true },
         "g10" => Profile { width: 352, fps: 8, rate: 700, crf: 29, threads: 1, sub: true, fast: true },
         _ => return None,
@@ -167,6 +169,10 @@ pub struct Hls {
     /// hoặc do ffmpeg đổi kiểu truyền (TCP ↔ HTTP) — chưa đủ căn cứ để nghỉ 30 phút và
     /// khiến cả lưới báo "Không có tín hiệu" oan. Chỉ nghỉ khi sai từ AUTH_STRIKES lần.
     auth_strikes: Mutex<HashMap<String, u32>>,
+    /// Kênh cuối cùng đã xác nhận sống của từng cơ sở. Vòng quét nền thử đúng kênh này
+    /// trước thay vì luôn bắt đầu từ kênh đầu danh sách — mỗi lần thử là một lần đăng
+    /// nhập RTSP, và Dahua khoá tài khoản sau 5 lần sai.
+    alive_ch: Mutex<HashMap<String, u32>>,
 }
 
 /// Tạo (hoặc dùng lại) thư mục ghi được dưới base; không ghi được thì thử tên khác.
@@ -230,7 +236,8 @@ impl Hls {
         Hls { max, ffmpeg, helper, sdk_lib, base: dir, sessions: Mutex::new(HashMap::new()), pb: Mutex::new(HashMap::new()), enabled, vaapi, http_mode: Mutex::new(HashMap::new()),
             probing: Mutex::new(HashMap::new()), fail_until: Mutex::new(HashMap::new()), evict_at: Mutex::new(HashMap::new()),
             sub: Mutex::new(HashMap::new()), deep: Mutex::new(HashMap::new()), offline: Mutex::new(HashMap::new()),
-            auth_fail: Mutex::new(HashMap::new()), auth_strikes: Mutex::new(HashMap::new()) }
+            auth_fail: Mutex::new(HashMap::new()), auth_strikes: Mutex::new(HashMap::new()),
+            alive_ch: Mutex::new(HashMap::new()) }
     }
 
     /// Phát lại bản ghi qua NetSDK (hồ sơ pbNNN).
@@ -348,6 +355,14 @@ impl Hls {
     }
 
     /// Bỏ chặn ngay (khi người dùng bấm thử lại hoặc vòng quét thấy cơ sở đã sống).
+    /// Kênh đã biết là sống của cơ sở (dùng cho vòng quét sức khoẻ).
+    pub fn known_alive(&self, id: &str) -> Option<u32> {
+        self.alive_ch.lock().ok()?.get(id).copied()
+    }
+    pub fn set_alive_channel(&self, id: &str, ch: u32) {
+        if let Ok(mut m) = self.alive_ch.lock() { m.insert(id.to_string(), ch); }
+    }
+
     pub fn unblock_store(&self, id: &str) {
         self.offline.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
     }
@@ -610,6 +625,14 @@ impl Hls {
         if deep {
             args.extend(["-analyzeduration".into(), "5000000".into(),
                 "-probesize".into(), "12000000".into()]);
+        } else {
+            // Đo trên 6 đầu ghi thật: mặc định ffmpeg dò luồng 5 s / 5 MB nên phải
+            // chờ ~4,7 s mới có segment đầu. Hạ xuống 0,2 s / 1 MB + không xếp lại
+            // gói (RTSP đi TCP/HTTP nên vốn đã đúng thứ tự) → còn ~3,4–4,5 s.
+            args.extend(["-analyzeduration".into(), "200000".into(),
+                "-probesize".into(), "1000000".into(),
+                "-max_delay".into(), "500000".into(),
+                "-reorder_queue_size".into(), "0".into()]);
         }
         args.extend(["-i".into(), url]);
         if self.vaapi.is_some() {
@@ -655,14 +678,23 @@ impl Hls {
         // (C) lưới dày dùng keyframe 1 giây: ít CPU/bitrate hơn
         let kf = if profile == "g8" || profile == "g10" { "1" } else { "0.5" };
         let gop = if kf == "1" { "12" } else { "10" };
+        let hls_time = if profile == "hd" { "0.5" } else { "1" };
         args.extend(["-g".into(), gop.to_string(),
             "-force_key_frames".into(), format!("expr:gte(t,n_forced*{kf})"),
             "-f".into(), "hls".into(),
-            "-hls_time".into(), if profile == "hd" { "0.5".into() } else { "1".into() },
+            "-hls_time".into(), hls_time.into(),
             "-hls_list_size".into(), if profile == "hd" { "8".into() } else { "6".into() },
             "-hls_flags".into(), "delete_segments+omit_endlist+independent_segments+temp_file".into(),
             "-hls_segment_filename".into(), dir.join("seg%03d.ts").to_string_lossy().to_string(),
             dir.join("index.m3u8").to_string_lossy().to_string()]);
+        // Segment đầu ngắn hơn (0,7 s) để hình lên sớm; từ segment 2 trở đi vẫn 1 s.
+        // Lưu ý: KHÔNG dùng 0,5 s — playlist ghi #EXT-X-TARGETDURATION:0 (hls.js từ chối).
+        // Hồ sơ hd có hls_time 0,5 s nên không áp dụng (init phải < hls_time).
+        if hls_time == "1" {
+            let pos = args.len() - 3; // ngay trước -hls_segment_filename
+            args.insert(pos, "-hls_init_time".into());
+            args.insert(pos + 1, "0.7".into());
+        }
         // ghi stderr của ffmpeg ra ff.log trong thư mục phiên: lỗi RTSP trước đây bị nuốt
         // hoàn toàn, chỉ thấy "404 Chưa có" sau 15 s mà không biết vì sao
         let log = std::fs::File::create(dir.join("ff.log")).ok();

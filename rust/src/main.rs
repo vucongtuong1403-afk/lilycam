@@ -969,8 +969,14 @@ fn spawn_health(app: Arc<App>) {
                         }
                         // 4 kênh đầu: nhiều đầu ghi tắt kênh 1–2 nhưng các kênh sau vẫn sống.
                         // Gặp 401 thì dừng cả vòng ngay — thử tiếp chỉ tổ khoá tài khoản.
+                        // Biết kênh nào sống rồi thì thử đúng kênh đó trước: mỗi lần thử là
+                        // một lần đăng nhập RTSP, giảm được thì đầu ghi bớt bị khoá.
+                        let known = app_hls.known_alive(&st.id);
+                        let mut cands: Vec<u32> = Vec::new();
+                        if let Some(k) = known { if list.contains(&k) { cands.push(k); } }
+                        for c in list.iter().take(4) { if !cands.contains(c) { cands.push(*c); } }
                         let mut auth_bad = false;
-                        for cand in list.iter().take(4) {
+                        for cand in cands.iter().take(4) {
                             match probe_rtsp(&ff, &st, *cand).await {
                                 Probe::Ok => { ch = *cand; ok = true; break; }
                                 Probe::AuthFail => { auth_bad = true; break; }
@@ -981,6 +987,7 @@ fn spawn_health(app: Arc<App>) {
                         if ok {
                             app_hls.unblock_store(&st.id);
                             app_hls.clear_auth_fail(&st.id);
+                            app_hls.set_alive_channel(&st.id, ch);
                         } else {
                             app_hls.block_store(&st.id);
                             if st.host.trim().is_empty() {

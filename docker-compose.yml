@@ -27,6 +27,9 @@ services:
       # ngừng thử trong 30 phút. Dahua khoá 5 phút sau 5 lần sai; nếu LilyCam vẫn thử tiếp
       # thì vừa không xem được, vừa đẩy đầu ghi vào vòng khoá vĩnh viễn.
       AUTH_BACKOFF: "1800"
+      # Phải bị 401 liên tiếp bao nhiêu lần mới cho cơ sở nghỉ 30 phút. Để 2 để một lần
+      # trục trặc thoáng qua không làm cả lưới báo "Không có tín hiệu" oan.
+      AUTH_STRIKES: "2"
       # watchdog nhiệt: chỉ cắt phiên khi ≥ 90°C suốt 30 s (3 mẫu) VÀ LilyCam đang
       # dùng ≥ TEMP_OWN_CPU % CPU; nóng do trình duyệt thì không cắt (chỉ cắt ở 92°C).
       # Hạ dưới 75°C thì bỏ đếm.

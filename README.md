@@ -263,7 +263,7 @@ Tối đa 14 phiên cùng lúc (`MAX_STREAMS`); rời cửa hàng/ẩn tab là p
 | Dữ liệu | Mật khẩu camera chỉ ở `data/cameras.json` (quyền 600) trên máy chủ |
 | API | Mọi endpoint camera (ảnh, HLS, PTZ, xem lại, chụp, cấu hình) đều cần phiên hợp lệ; chỉ `/api/login`, `/api/logout`, `/api/health`, `/api/capture/status` để mở |
 | Cơ sở mất kết nối | Vòng quét nền 15 phút đánh dấu, chặn mở phiên trong 3 phút để không đốt CPU; nút **Thử lại** mở chặn ngay. Hộp thoại Sức khỏe ghi rõ lý do: *mất điện/mất mạng*, *sai mật khẩu hoặc đang bị khoá*, hay *chưa có DDNS* |
-| Sai mật khẩu | Đầu ghi Dahua khoá tài khoản 300 s sau 5 lần sai. LilyCam thấy 401/403 là **ngừng thử trong 30 phút** (`AUTH_BACKOFF`) thay vì thử lại liên tục — nếu không, chính nó đẩy đầu ghi vào vòng khoá vĩnh viễn. Sửa mật khẩu trong `data/cameras.json` (hoặc bấm Thử lại) để xoá cờ nghỉ |
+| Sai mật khẩu | Đầu ghi Dahua khoá tài khoản 300 s sau 5 lần sai. LilyCam chỉ đọc **mã 401 thật** từ ffmpeg/Digest (không đoán theo chuỗi lỗi mạng), và phải sai **2 lần liên tiếp** (`AUTH_STRIKES`) mới tạm nghỉ 30 phút (`AUTH_BACKOFF`) — một lần trục trặc không làm cả lưới báo "Không có tín hiệu". Sửa mật khẩu trong `data/cameras.json` (hoặc bấm Thử lại) để xoá cờ nghỉ |
 
 **Nên làm thêm:**
 

@@ -862,44 +862,85 @@ async fn api_clip(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Que
 }
 
 
+/// Kết quả một lần thử mở luồng RTSP của một kênh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// Có khung hình → kênh sống.
+    Ok,
+    /// ffmpeg bị 401/Unauthorized: sai mật khẩu hoặc tài khoản đang bị khoá.
+    AuthFail,
+    /// Không mở được vì lý do khác (mất điện, mất mạng, kênh trống, codec lạ).
+    Dead,
+}
+
 /// Mở thử 1 kênh RTSP, lấy 1 khung hình → coi như kênh "sống".
 /// Thử cổng RTSP trước; không vào được (bị chặn 554) thì thử RTSP-trong-HTTP qua cổng web.
-async fn probe_rtsp(ffmpeg: &std::path::Path, s: &Store, ch: u32) -> bool {
+/// Gặp 401 thì DỪNG NGAY, không thử kiểu truyền còn lại: mỗi lần đăng nhập sai lại đẩy
+/// đầu ghi Dahua tới ngưỡng khoá tài khoản (5 lần sai = khoá 300 s, có khi 1800 s).
+async fn probe_rtsp(ffmpeg: &std::path::Path, s: &Store, ch: u32) -> Probe {
+    if s.host.trim().is_empty() { return Probe::Dead; }
     let url = format!("rtsp://{}:{}@{}:{}/cam/realmonitor?channel={}&subtype=0", s.user, s.pass, s.host, s.rtsp_port, ch);
     let url_http = format!("rtsp://{}:{}@{}:{}/cam/realmonitor?channel={}&subtype=0", s.user, s.pass, s.host, s.port, ch);
     // Đầu ghi bị chặn cổng RTSP thì đi thẳng RTSP-qua-HTTP, khỏi chờ 16 s vô ích.
-    if crate::hls::tcp_open(&s.host, s.rtsp_port, 3000) {
-        if try_rtsp(ffmpeg, &url, "tcp", 18).await { return true; }
-        return try_rtsp(ffmpeg, &url_http, "http", 18).await;
+    let order: [(&String, &str); 2] = if crate::hls::tcp_open(&s.host, s.rtsp_port, 3000) {
+        [(&url, "tcp"), (&url_http, "http")]
+    } else {
+        [(&url_http, "http"), (&url, "tcp")]
+    };
+    for (u, transport) in order {
+        match try_rtsp(ffmpeg, u, transport, 18).await {
+            Probe::Ok => return Probe::Ok,
+            Probe::AuthFail => return Probe::AuthFail,
+            Probe::Dead => {}
+        }
     }
-    if try_rtsp(ffmpeg, &url_http, "http", 18).await { return true; }
-    try_rtsp(ffmpeg, &url, "tcp", 18).await
+    Probe::Dead
 }
 
-/// Như probe_rtsp nhưng có App: khi đầu ghi từ chối xác thực (401) thì đánh dấu
-/// để cả vòng quét lẫn ffmpeg của lưới đều ngừng thử → không tự khoá tài khoản camera.
-async fn probe_rtsp_app(app: &Arc<App>, s: &Store, ch: u32) -> bool {
-    let ok = probe_rtsp(&app.ffmpeg, s, ch).await;
-    if !ok && crate::dahua::auth_rejected(s).await {
-        app.hls.note_auth_fail(&s.id);
+/// Như probe_rtsp nhưng có App: khi gặp 401 thì đếm số lần sai liên tiếp và chỉ cho
+/// cơ sở nghỉ khi đã đủ ngưỡng (AUTH_STRIKES, mặc định 2) → một lần trục trặc không
+/// làm cả lưới báo "Không có tín hiệu" suốt 30 phút.
+async fn probe_rtsp_app(app: &Arc<App>, s: &Store, ch: u32) -> Probe {
+    let r = probe_rtsp(&app.ffmpeg, s, ch).await;
+    match r {
+        Probe::Ok => { app.hls.clear_auth_fail(&s.id); Probe::Ok }
+        Probe::AuthFail => { app.hls.add_auth_strike(&s.id); Probe::AuthFail }
+        Probe::Dead => Probe::Dead,
     }
-    ok
 }
 
-/// Lấy 1 khung hình từ URL RTSP với kiểu truyền cho trước.
-async fn try_rtsp(ffmpeg: &std::path::Path, url: &str, transport: &str, secs: u64) -> bool {
+/// Lấy 1 khung hình từ URL RTSP với kiểu truyền cho trước. Đọc stderr để phân biệt
+/// "401 Unauthorized" (sai mật khẩu/khoá) với lỗi kết nối — dựa vào chuỗi lỗi của
+/// tầng HTTP như trước là đoán mò, vì lỗi mạng cũng có thể chứa "401".
+async fn try_rtsp(ffmpeg: &std::path::Path, url: &str, transport: &str, secs: u64) -> Probe {
     let mut cmd = tokio::process::Command::new(ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-rtsp_transport", transport, "-timeout", "6000000",
             "-i", url, "-frames:v", "1", "-f", "null", "-"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    match cmd.spawn() {
-        Ok(mut c) => match tokio::time::timeout(std::time::Duration::from_secs(secs), c.wait()).await {
-            Ok(Ok(st)) => st.success(),
-            _ => { let _ = c.start_kill(); false }
-        },
-        Err(_) => false,
+        .stderr(std::process::Stdio::piped());
+    let mut c = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return Probe::Dead,
+    };
+    // stderr phải đọc song song với wait, nếu không ffmpeg chặn khi pipe đầy.
+    let mut err = String::new();
+    let reader = c.stderr.take().map(|mut s| tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
+        String::from_utf8_lossy(&buf).to_string()
+    }));
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(secs), c.wait()).await {
+        Ok(Ok(st)) => Some(st),
+        _ => { let _ = c.start_kill(); None }
+    };
+    if let Some(h) = reader { if let Ok(t) = h.await { err.push_str(&t); } }
+    if status.map(|s| s.success()).unwrap_or(false) { return Probe::Ok; }
+    let low = err.to_lowercase();
+    if low.contains("401") || low.contains("unauthorized") || low.contains("authorization failed") {
+        Probe::AuthFail
+    } else {
+        Probe::Dead
     }
 }
 
@@ -926,12 +967,16 @@ fn spawn_health(app: Arc<App>) {
                                 "auth": true, "why": "Đang tạm nghỉ vì sai mật khẩu (tự thử lại sau 30 phút)",
                                 "at": crate::auth::now_ms() });
                         }
-                        // 4 kênh đầu: nhiều đầu ghi tắt kênh 1–2 nhưng các kênh sau vẫn sống
+                        // 4 kênh đầu: nhiều đầu ghi tắt kênh 1–2 nhưng các kênh sau vẫn sống.
+                        // Gặp 401 thì dừng cả vòng ngay — thử tiếp chỉ tổ khoá tài khoản.
+                        let mut auth_bad = false;
                         for cand in list.iter().take(4) {
-                            if probe_rtsp(&ff, &st, *cand).await { ch = *cand; ok = true; break; }
+                            match probe_rtsp(&ff, &st, *cand).await {
+                                Probe::Ok => { ch = *cand; ok = true; break; }
+                                Probe::AuthFail => { auth_bad = true; break; }
+                                Probe::Dead => {}
+                            }
                         }
-                        // Chết hết: hỏi thẳng đầu ghi xem có phải do mật khẩu/khoá không
-                        // (1 request Digest cho mỗi cơ sở hỏng, 15 phút một lần).
                         let mut why = "";
                         if ok {
                             app_hls.unblock_store(&st.id);
@@ -940,11 +985,30 @@ fn spawn_health(app: Arc<App>) {
                             app_hls.block_store(&st.id);
                             if st.host.trim().is_empty() {
                                 why = "Chưa có DDNS/địa chỉ (chỉ có số serial)";
-                            } else if crate::dahua::auth_rejected(&st).await {
-                                app_hls.note_auth_fail(&st.id);
-                                why = "Sai mật khẩu hoặc đầu ghi đang khoá tài khoản";
+                            } else if auth_bad {
+                                // 401 từ chính ffmpeg: chắc chắn sai mật khẩu hoặc đang bị khoá.
+                                if app_hls.add_auth_strike(&st.id) {
+                                    why = "Sai mật khẩu hoặc đầu ghi đang khoá tài khoản";
+                                } else {
+                                    why = "Đầu ghi từ chối đăng nhập — sẽ thử lại ở vòng sau";
+                                }
                             } else {
-                                why = "Không kết nối được (mất điện / mất mạng / đổi IP)";
+                                // Không có 401: hỏi thêm 1 câu Digest để chắc đây là mất kết nối.
+                                match crate::dahua::auth_state(&st).await {
+                                    crate::dahua::AuthState::Rejected => {
+                                        if app_hls.add_auth_strike(&st.id) {
+                                            why = "Sai mật khẩu hoặc đầu ghi đang khoá tài khoản";
+                                        } else {
+                                            why = "Đầu ghi từ chối đăng nhập — sẽ thử lại ở vòng sau";
+                                        }
+                                    }
+                                    crate::dahua::AuthState::Ok => {
+                                        why = "Mật khẩu đúng nhưng chưa lấy được hình (kênh trống / đầu ghi bận)";
+                                    }
+                                    crate::dahua::AuthState::Unreachable => {
+                                        why = "Không kết nối được (mất điện / mất mạng / đổi IP)";
+                                    }
+                                }
                             }
                         }
                         json!({ "id": st.id, "name": st.name, "ch": ch, "ok": ok, "why": why,
@@ -1014,11 +1078,12 @@ async fn api_cam_health_one(State(app): State<Arc<App>>, Path(id): Path<String>,
     let mut out = Vec::new();
     let mut rejected = false;
     for ch in chans {
-        let ok = probe_rtsp_app(&app, &s, ch).await;
+        let r = probe_rtsp_app(&app, &s, ch).await;
+        let ok = r == Probe::Ok;
         out.push(json!({ "ch": ch, "ok": ok }));
         // Sai mật khẩu/khoá: các kênh còn lại chắc chắn cũng hỏng, dừng luôn cho khỏi
         // cộng thêm lần đăng nhập sai (mỗi lần sai đẩy đầu ghi tới ngưỡng khoá).
-        if !ok && app.hls.auth_blocked(&s.id) { rejected = true; break; }
+        if r == Probe::AuthFail || app.hls.auth_blocked(&s.id) { rejected = true; break; }
     }
     json_res(StatusCode::OK, json!({ "id": s.id, "name": s.name, "port": s.port,
         "authFailed": rejected, "channels": out }))
@@ -1052,7 +1117,7 @@ async fn api_store_new(State(app): State<Arc<App>>, headers: HeaderMap, body: St
         sdk_port: v.get("sdkPort").and_then(|x| x.as_u64()).map(|n| n as u16).unwrap_or(37777) };
     let mut live: Vec<u32> = Vec::new();
     for ch in channels.iter() {
-        if probe_rtsp(&app.ffmpeg, &probe_store, *ch).await { live.push(*ch); }
+        if probe_rtsp(&app.ffmpeg, &probe_store, *ch).await == Probe::Ok { live.push(*ch); }
     }
     if live.is_empty() {
         return err_res(StatusCode::BAD_REQUEST, "Không kênh nào có tín hiệu — kiểm tra host / tài khoản / mật khẩu");

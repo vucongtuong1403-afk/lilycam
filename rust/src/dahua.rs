@@ -119,12 +119,33 @@ async fn open(store: &Store, path: &str, method: &str) -> Result<reqwest::Respon
     Ok(first)
 }
 
-/// Đầu ghi có chấp nhận mật khẩu đã lưu không? Hỏi bằng Digest, KHÔNG tính là lần
-/// đăng nhập sai ở phía RTSP — nhưng vẫn dùng để biết 401/403 là sai xác thực.
-pub async fn auth_rejected(store: &Store) -> bool {
+/// Kết quả kiểm tra tài khoản bằng Digest. Phân biệt rõ "đầu ghi từ chối mật khẩu"
+/// với "không kết nối được": trước đây chỉ so khớp chuỗi nên lỗi mạng có chữ "401"
+/// (hoặc đầu ghi bận trả 403) bị hiểu nhầm là sai mật khẩu → cả lưới nghỉ 30 phút oan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthState {
+    /// Đăng nhập được — mật khẩu đúng.
+    Ok,
+    /// Đầu ghi trả 401/403: sai mật khẩu hoặc tài khoản đang bị khoá.
+    Rejected,
+    /// Không có phản hồi (mất điện, mất mạng, đổi IP, cổng chặn).
+    Unreachable,
+}
+
+/// Hỏi thẳng đầu ghi một câu bằng Digest để biết mật khẩu còn đúng không.
+pub async fn auth_state(store: &Store) -> AuthState {
+    if store.host.trim().is_empty() {
+        return AuthState::Unreachable;
+    }
     match open(store, "/cgi-bin/global.cgi?action=getCurrentTime", "GET").await {
-        Ok(_) => false,
-        Err(e) => e.contains("Sai tài khoản") || e.contains("401") || e.contains("403"),
+        Ok(_) => AuthState::Ok,
+        Err(e) => {
+            let rejected = e.contains("Sai tài khoản")
+                || e.contains("Thiết bị từ chối (401)")
+                || e.contains("HTTP 401")
+                || e.contains("HTTP 403");
+            if rejected { AuthState::Rejected } else { AuthState::Unreachable }
+        }
     }
 }
 

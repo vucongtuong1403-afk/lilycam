@@ -876,6 +876,16 @@ async fn probe_rtsp(ffmpeg: &std::path::Path, s: &Store, ch: u32) -> bool {
     try_rtsp(ffmpeg, &url, "tcp", 18).await
 }
 
+/// Như probe_rtsp nhưng có App: khi đầu ghi từ chối xác thực (401) thì đánh dấu
+/// để cả vòng quét lẫn ffmpeg của lưới đều ngừng thử → không tự khoá tài khoản camera.
+async fn probe_rtsp_app(app: &Arc<App>, s: &Store, ch: u32) -> bool {
+    let ok = probe_rtsp(&app.ffmpeg, s, ch).await;
+    if !ok && crate::dahua::auth_rejected(s).await {
+        app.hls.note_auth_fail(&s.id);
+    }
+    ok
+}
+
 /// Lấy 1 khung hình từ URL RTSP với kiểu truyền cho trước.
 async fn try_rtsp(ffmpeg: &std::path::Path, url: &str, transport: &str, secs: u64) -> bool {
     let mut cmd = tokio::process::Command::new(ffmpeg);
@@ -909,6 +919,12 @@ fn spawn_health(app: Arc<App>) {
                         let list: Vec<u32> = st.channels.clone().unwrap_or_else(|| (1..=st.cameras.max(1)).collect());
                         let mut ch = list.first().copied().unwrap_or(1);
                         let mut ok = false;
+                        // Đang trong thời gian nghỉ vì sai mật khẩu: bỏ qua hẳn cơ sở này.
+                        // (Dahua khoá tài khoản 300 s sau 5 lần sai — thử nhiều là tự khoá.)
+                        if app_hls.auth_blocked(&st.id) {
+                            return json!({ "id": st.id, "name": st.name, "ch": ch, "ok": false,
+                                "auth": true, "at": crate::auth::now_ms() });
+                        }
                         // 4 kênh đầu: nhiều đầu ghi tắt kênh 1–2 nhưng các kênh sau vẫn sống
                         for cand in list.iter().take(4) {
                             if probe_rtsp(&ff, &st, *cand).await { ch = *cand; ok = true; break; }
@@ -978,12 +994,19 @@ async fn api_cam_health_one(State(app): State<Arc<App>>, Path(id): Path<String>,
     }
     let s = match app.store(&id) { Some(s) => s, None => return err_res(StatusCode::NOT_FOUND, "Không có cơ sở này") };
     let chans = s.channels.clone().unwrap_or_else(|| (1..=s.cameras.max(1)).collect::<Vec<u32>>());
+    // Người dùng chủ động bấm "Quét kênh" → xoá cờ nghỉ để thử lại ngay từ đầu.
+    app.hls.clear_auth_fail(&s.id);
     let mut out = Vec::new();
+    let mut rejected = false;
     for ch in chans {
-        let ok = probe_rtsp(&app.ffmpeg, &s, ch).await;
+        let ok = probe_rtsp_app(&app, &s, ch).await;
         out.push(json!({ "ch": ch, "ok": ok }));
+        // Sai mật khẩu/khoá: các kênh còn lại chắc chắn cũng hỏng, dừng luôn cho khỏi
+        // cộng thêm lần đăng nhập sai (mỗi lần sai đẩy đầu ghi tới ngưỡng khoá).
+        if !ok && app.hls.auth_blocked(&s.id) { rejected = true; break; }
     }
-    json_res(StatusCode::OK, json!({ "id": s.id, "name": s.name, "port": s.port, "channels": out }))
+    json_res(StatusCode::OK, json!({ "id": s.id, "name": s.name, "port": s.port,
+        "authFailed": rejected, "channels": out }))
 }
 
 /// Thêm đầu ghi mới (dải kênh "1,3,5-8"); chỉ lưu kênh thật sự có hình.

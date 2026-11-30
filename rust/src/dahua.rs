@@ -103,12 +103,29 @@ async fn open(store: &Store, path: &str, method: &str) -> Result<reqwest::Respon
         if chal.is_empty() { return Err("Thiết bị từ chối (401)".into()); }
         let hdr = build_auth(&parse_challenge(&chal), &store.user, &store.pass, method, path);
         let second = c.request(m, &url).header(reqwest::header::AUTHORIZATION, hdr).send().await.map_err(|e| e.to_string())?;
-        if second.status() == reqwest::StatusCode::UNAUTHORIZED { return Err("Sai tài khoản / mật khẩu camera".into()); }
-        if !second.status().is_success() { return Err(format!("Thiết bị trả về HTTP {}", second.status())); }
+        if second.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err("Sai tài khoản / mật khẩu camera".into());
+        }
+        if !second.status().is_success() {
+            // Dahua trả 403 kèm JSON {"ErrorCode":268632081} khi tài khoản đang bị khoá
+            // sau nhiều lần đăng nhập sai — phải coi là sai xác thực để ngừng thử.
+            let code = second.status().as_u16();
+            if code == 403 { return Err("Sai tài khoản / mật khẩu camera (đang bị khoá)".into()); }
+            return Err(format!("Thiết bị trả về HTTP {code}"));
+        }
         return Ok(second);
     }
     if !first.status().is_success() { return Err(format!("Thiết bị trả về HTTP {}", first.status())); }
     Ok(first)
+}
+
+/// Đầu ghi có chấp nhận mật khẩu đã lưu không? Hỏi bằng Digest, KHÔNG tính là lần
+/// đăng nhập sai ở phía RTSP — nhưng vẫn dùng để biết 401/403 là sai xác thực.
+pub async fn auth_rejected(store: &Store) -> bool {
+    match open(store, "/cgi-bin/global.cgi?action=getCurrentTime", "GET").await {
+        Ok(_) => false,
+        Err(e) => e.contains("Sai tài khoản") || e.contains("401") || e.contains("403"),
+    }
 }
 
 pub async fn snapshot(store: &Store, ch: u32) -> Result<Vec<u8>, String> {

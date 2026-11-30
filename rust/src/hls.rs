@@ -37,6 +37,13 @@ const EVICT_COOLDOWN: Duration = Duration::from_secs(10);
 /// Cơ sở đã bị vòng quét nền xác định mất kết nối thì không mở phiên trong chừng này giây.
 const OFFLINE_BACKOFF: Duration = Duration::from_secs(180);
 
+/// Đầu ghi từ chối mật khẩu thì nghỉ bao lâu mới thử lại (giây). Dahua khoá tài khoản
+/// sau 5 lần sai liên tiếp, nên phải thưa hơn hẳn ngưỡng đó — mặc định 30 phút.
+fn auth_backoff() -> Duration {
+    let s = std::env::var("AUTH_BACKOFF").ok().and_then(|v| v.parse().ok()).unwrap_or(1800u64);
+    Duration::from_secs(s)
+}
+
 /// Lần cuối in cảnh báo "đủ phiên" (mili giây UNIX) — để không spam log mỗi request.
 static LAST_FULL_LOG: AtomicU64 = AtomicU64::new(0);
 
@@ -147,6 +154,9 @@ pub struct Hls {
     /// OFFLINE_BACKOFF giây. Trước đây 6 ô lưới của một cơ sở mất điện vẫn mở ffmpeg
     /// liên tục (51 lần/15 phút với 25 Xuân La) — vừa tốn CPU vừa đầy log.
     offline: Mutex<HashMap<String, Instant>>,
+    /// Cơ sở vừa bị đầu ghi từ chối xác thực (401/403). Dahua khoá tài khoản 300 s sau
+    /// 5 lần sai, nên mỗi store chỉ được thử LẠI sau AUTH_BACKOFF giây.
+    auth_fail: Mutex<HashMap<String, Instant>>,
 }
 
 /// Tạo (hoặc dùng lại) thư mục ghi được dưới base; không ghi được thì thử tên khác.
@@ -209,7 +219,8 @@ impl Hls {
         };
         Hls { max, ffmpeg, helper, sdk_lib, base: dir, sessions: Mutex::new(HashMap::new()), pb: Mutex::new(HashMap::new()), enabled, vaapi, http_mode: Mutex::new(HashMap::new()),
             probing: Mutex::new(HashMap::new()), fail_until: Mutex::new(HashMap::new()), evict_at: Mutex::new(HashMap::new()),
-            sub: Mutex::new(HashMap::new()), deep: Mutex::new(HashMap::new()), offline: Mutex::new(HashMap::new()) }
+            sub: Mutex::new(HashMap::new()), deep: Mutex::new(HashMap::new()), offline: Mutex::new(HashMap::new()),
+            auth_fail: Mutex::new(HashMap::new()) }
     }
 
     /// Phát lại bản ghi qua NetSDK (hồ sơ pbNNN).
@@ -276,6 +287,32 @@ impl Hls {
         m.contains_key(id)
     }
 
+    /// Đầu ghi vừa từ chối mật khẩu → nghỉ AUTH_BACKOFF giây rồi mới thử lại,
+    /// tránh tự khoá tài khoản (Dahua: 5 lần sai = khoá 300 s).
+    pub fn note_auth_fail(&self, id: &str) {
+        let until = Instant::now() + auth_backoff();
+        let mut m = self.auth_fail.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !m.contains_key(id);
+        m.insert(id.to_string(), until);
+        drop(m);
+        if first {
+            println!("[auth] {id} từ chối mật khẩu — tạm ngừng thử {}s", auth_backoff().as_secs());
+        }
+    }
+
+    /// Cơ sở đang trong thời gian nghỉ vì sai xác thực?
+    pub fn auth_blocked(&self, id: &str) -> bool {
+        let now = Instant::now();
+        let mut m = self.auth_fail.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, t| *t > now);
+        m.contains_key(id)
+    }
+
+    /// Xoá cờ sai xác thực (khi người dùng vừa sửa mật khẩu trong giao diện).
+    pub fn clear_auth_fail(&self, id: &str) {
+        self.auth_fail.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    }
+
     /// Bỏ chặn ngay (khi người dùng bấm thử lại hoặc vòng quét thấy cơ sở đã sống).
     pub fn unblock_store(&self, id: &str) {
         self.offline.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
@@ -291,6 +328,9 @@ impl Hls {
     /// Trả nội dung file trong phiên (tự mở phiên nếu chưa có, chờ tới khi có segment đầu).
     pub async fn playlist_file(&self, store: &Store, ch: u32, profile: &str, file: &str) -> Option<Vec<u8>> {
         if self.store_blocked(&store.id) { return None; }
+        // Đầu ghi đã từ chối mật khẩu: KHÔNG spawn ffmpeg (mỗi ffmpeg = 1 lần đăng nhập,
+        // 5 lần là đầu ghi khoá tài khoản 300 s). Chờ người dùng sửa mật khẩu hoặc hết backoff.
+        if self.auth_blocked(&store.id) { return None; }
         self.sweep();
         if profile.starts_with("pb") { return self.playlist_pb(store, ch, profile, file).await; }
         let key = format!("{}-{}-{}", store.id, ch, profile);

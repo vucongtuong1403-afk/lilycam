@@ -2346,6 +2346,14 @@ async function loadHealth() {
       const st = document.createElement('span');
       st.className = 'hstate';
       st.textContent = s.ok ? 'OK' : 'MẤT KẾT NỐI';
+      if (!s.ok && s.why) {
+        st.title = s.why;
+        st.textContent = 'MẤT KẾT NỐI';
+        const tip = document.createElement('span');
+        tip.className = 'hwhy';
+        tip.textContent = s.why;
+        nm.after(tip);
+      }
       const scan = document.createElement('button');
       scan.className = 'btn btn-ghost hscan';
       scan.type = 'button';

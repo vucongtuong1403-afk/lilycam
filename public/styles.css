@@ -711,5 +711,6 @@ a { color: inherit; text-decoration: none; }
 .hdot.bad { background: #ef4444; box-shadow: 0 0 8px #ef444466; }
 .health-row .hname { flex: 1 1 220px; font-size: 13px; color: #dbe6f0; }
 .health-row .hstate { font-size: 11px; letter-spacing: .05em; color: #8ba0b6; }
+.health-row .hwhy { flex: 1 1 100%; font-size: 11px; color: #f0a6a6; padding-left: 19px; opacity: .9; }
 .hchans { flex: 1 1 100%; font-size: 11.5px; color: #a8bccd; padding-left: 19px; }
 

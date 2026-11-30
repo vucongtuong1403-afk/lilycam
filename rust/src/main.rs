@@ -923,16 +923,31 @@ fn spawn_health(app: Arc<App>) {
                         // (Dahua khoá tài khoản 300 s sau 5 lần sai — thử nhiều là tự khoá.)
                         if app_hls.auth_blocked(&st.id) {
                             return json!({ "id": st.id, "name": st.name, "ch": ch, "ok": false,
-                                "auth": true, "at": crate::auth::now_ms() });
+                                "auth": true, "why": "Đang tạm nghỉ vì sai mật khẩu (tự thử lại sau 30 phút)",
+                                "at": crate::auth::now_ms() });
                         }
                         // 4 kênh đầu: nhiều đầu ghi tắt kênh 1–2 nhưng các kênh sau vẫn sống
                         for cand in list.iter().take(4) {
                             if probe_rtsp(&ff, &st, *cand).await { ch = *cand; ok = true; break; }
                         }
-                        // Cơ sở mất điện/mạng: chặn hẳn mở phiên cho tới vòng quét sau.
-                        // Trước đây 6 ô lưới của 25 Xuân La vẫn spawn ffmpeg 51 lần/15 phút.
-                        if ok { app_hls.unblock_store(&st.id); } else { app_hls.block_store(&st.id); }
-                        json!({ "id": st.id, "name": st.name, "ch": ch, "ok": ok,
+                        // Chết hết: hỏi thẳng đầu ghi xem có phải do mật khẩu/khoá không
+                        // (1 request Digest cho mỗi cơ sở hỏng, 15 phút một lần).
+                        let mut why = "";
+                        if ok {
+                            app_hls.unblock_store(&st.id);
+                            app_hls.clear_auth_fail(&st.id);
+                        } else {
+                            app_hls.block_store(&st.id);
+                            if st.host.trim().is_empty() {
+                                why = "Chưa có DDNS/địa chỉ (chỉ có số serial)";
+                            } else if crate::dahua::auth_rejected(&st).await {
+                                app_hls.note_auth_fail(&st.id);
+                                why = "Sai mật khẩu hoặc đầu ghi đang khoá tài khoản";
+                            } else {
+                                why = "Không kết nối được (mất điện / mất mạng / đổi IP)";
+                            }
+                        }
+                        json!({ "id": st.id, "name": st.name, "ch": ch, "ok": ok, "why": why,
                             "at": crate::auth::now_ms() })
                     }));
                 }

@@ -107,10 +107,20 @@ async fn open(store: &Store, path: &str, method: &str) -> Result<reqwest::Respon
             return Err("Sai tài khoản / mật khẩu camera".into());
         }
         if !second.status().is_success() {
-            // Dahua trả 403 kèm JSON {"ErrorCode":268632081} khi tài khoản đang bị khoá
-            // sau nhiều lần đăng nhập sai — phải coi là sai xác thực để ngừng thử.
             let code = second.status().as_u16();
-            if code == 403 { return Err("Sai tài khoản / mật khẩu camera (đang bị khoá)".into()); }
+            // 403 có thể là khoá tài khoản (ErrorCode 268632081) NHƯNG cũng có thể là
+            // "kênh không tồn tại" hoặc đầu ghi đang bận. Chỉ coi là sai xác thực khi
+            // thân phản hồi đúng là lỗi quyền — nếu không sẽ tự khoá oan cả cơ sở.
+            if code == 403 || code == 401 {
+                let body = second.text().await.unwrap_or_default().to_lowercase();
+                let auth = body.contains("invalid authority")
+                    || body.contains("268632081")
+                    || body.contains("268632071")
+                    || body.contains("password not valid")
+                    || body.is_empty();
+                if auth { return Err("Sai tài khoản / mật khẩu camera (đang bị khoá)".into()); }
+                return Err(format!("Đầu ghi từ chối yêu cầu (HTTP {code})"));
+            }
             return Err(format!("Thiết bị trả về HTTP {code}"));
         }
         return Ok(second);
@@ -140,10 +150,12 @@ pub async fn auth_state(store: &Store) -> AuthState {
     match open(store, "/cgi-bin/global.cgi?action=getCurrentTime", "GET").await {
         Ok(_) => AuthState::Ok,
         Err(e) => {
+            // Lưu ý: KHÔNG coi mọi chuỗi chứa "403" là sai xác thực — đầu ghi còn trả
+            // 403 cho kênh không tồn tại hoặc khi đang bận, và lỗi mạng của reqwest
+            // cũng có thể chứa con số đó. Chỉ hai nhánh xác thực tường minh ở `open`.
             let rejected = e.contains("Sai tài khoản")
                 || e.contains("Thiết bị từ chối (401)")
-                || e.contains("HTTP 401")
-                || e.contains("HTTP 403");
+                || e.contains("HTTP 401");
             if rejected { AuthState::Rejected } else { AuthState::Unreachable }
         }
     }

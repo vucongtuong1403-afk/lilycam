@@ -173,6 +173,9 @@ pub struct Hls {
     /// trước thay vì luôn bắt đầu từ kênh đầu danh sách — mỗi lần thử là một lần đăng
     /// nhập RTSP, và Dahua khoá tài khoản sau 5 lần sai.
     alive_ch: Mutex<HashMap<String, u32>>,
+    /// Giới hạn số ffmpeg chụp ảnh nét chạy song song: mỗi lượt mở thêm một kết nối
+    /// RTSP tới đầu ghi nên không được thả không giới hạn.
+    hq_slots: tokio::sync::Semaphore,
 }
 
 /// Tạo (hoặc dùng lại) thư mục ghi được dưới base; không ghi được thì thử tên khác.
@@ -237,7 +240,69 @@ impl Hls {
             probing: Mutex::new(HashMap::new()), fail_until: Mutex::new(HashMap::new()), evict_at: Mutex::new(HashMap::new()),
             sub: Mutex::new(HashMap::new()), deep: Mutex::new(HashMap::new()), offline: Mutex::new(HashMap::new()),
             auth_fail: Mutex::new(HashMap::new()), auth_strikes: Mutex::new(HashMap::new()),
-            alive_ch: Mutex::new(HashMap::new()) }
+            alive_ch: Mutex::new(HashMap::new()),
+            hq_slots: tokio::sync::Semaphore::new(4) }
+    }
+
+    /// Chụp MỘT khung hình NÉT từ RTSP để đính vào biên bản sự cố.
+    /// /cgi-bin/snapshot.cgi của Dahua luôn trả 352x288 và bỏ qua tham số width/height,
+    /// nên ảnh ghi nhận trước đây bị nhoè khi phóng to. Lấy khung từ luồng chính
+    /// (subtype=0) rồi xuất JPEG chất lượng 2 → 1280x720 sắc nét.
+    pub async fn hq_frame(&self, store: &Store, ch: u32, subtype: u8) -> Result<Vec<u8>, String> {
+        let _permit = self.hq_slots.acquire().await.map_err(|e| e.to_string())?;
+        if !self.enabled { return Err("Máy chủ thiếu ffmpeg".into()); }
+        let http_mode = {
+            let m = self.http_mode.lock().unwrap_or_else(|e| e.into_inner());
+            m.get(&store.id).copied().unwrap_or(false)
+        };
+        let port = if http_mode { store.port } else { store.rtsp_port };
+        let dir = self.base.join(format!("hq-{}-{}-{}", store.id, ch, crate::auth::now_ms()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục tạm: {e}"))?;
+        let mut last_err = String::from("Không lấy được khung hình nét");
+        // Kênh nào đã biết hỏng một luồng (ghi trong `sub` lúc xem live) thì thử luồng
+        // còn lại trước — tránh mất 4–14 s chờ luồng chết rồi mới lấy được ảnh.
+        let known = self.sub.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&format!("{}-{}", store.id, ch)).copied();
+        let first = known.unwrap_or(subtype).min(1);
+        let order: [u8; 2] = [first, 1 - first];
+        for (i, sub) in order.iter().enumerate() {
+            let out = dir.join(format!("f{i}.jpg"));
+            let url = format!("rtsp://{}:{}@{}:{}/cam/realmonitor?channel={}&subtype={}",
+                store.user, store.pass, store.host, port, ch, sub);
+            let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+            args.extend(["-rtsp_transport".into(), if http_mode { "http".into() } else { "tcp".into() }]);
+            args.extend(["-timeout".into(), "8000000".into(),
+                "-analyzeduration".into(), "1000000".into(),
+                "-probesize".into(), "3000000".into(),
+                "-i".into(), url,
+                "-frames:v".into(), "1".into(),
+                // Làm nét nhẹ: đo trên ảnh 25 Xuân La / 319 Lê Lợi thấy chữ và mép vật thể
+                // rõ hơn rệt, file chỉ to thêm ~14 %, giữ nguyên độ phân giải.
+                "-vf".into(), "unsharp=5:5:1.2:5:5:0.0".into(),
+                "-q:v".into(), "2".into(),
+                "-y".into(), out.display().to_string()]);
+            let run = Command::new(&self.ffmpeg).args(&args)
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .status();
+            // 287 Nguyễn Trãi mất 13–20 s mới trả khung đầu (đầu ghi chậm, mạng chỉ 2 ms)
+            // nên chờ lâu hơn để không mất ảnh nét.
+            match tokio::time::timeout(Duration::from_secs(26), run).await {
+                Ok(Ok(st)) if st.success() => {
+                    if let Ok(b) = std::fs::read(&out) {
+                        if !b.is_empty() {
+                            let _ = std::fs::remove_dir_all(&dir);
+                            return Ok(b);
+                        }
+                    }
+                    last_err = "Khung hình rỗng".into();
+                }
+                Ok(Ok(st)) => last_err = format!("ffmpeg thoát với mã {}", st.code().unwrap_or(-1)),
+                Ok(Err(e)) => last_err = format!("Không chạy được ffmpeg: {e}"),
+                Err(_) => last_err = "Đầu ghi không trả khung hình trong 26 s".into(),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Err(last_err)
     }
 
     /// Phát lại bản ghi qua NetSDK (hồ sơ pbNNN).

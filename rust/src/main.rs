@@ -514,6 +514,18 @@ async fn api_snap(State(app): State<Arc<App>>, headers: HeaderMap, Path((id, ch)
             None => return (StatusCode::NO_CONTENT, [(header::CACHE_CONTROL, "no-store")], Body::empty()).into_response(),
         }
     }
+    // hq=1: ảnh NÉT cho biên bản sự cố — lấy khung từ luồng chính qua ffmpeg.
+    // snapshot.cgi của Dahua cố định 352x288 nên ảnh cũ nhoè khi phóng to.
+    if q.get("hq").map(|v| v == "1").unwrap_or(false) {
+        let sub = q.get("sub").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+        return match app.hls.hq_frame(&store, ch, sub).await {
+            Ok(buf) => jpeg_response(buf),
+            Err(e) => {
+                println!("[snap] {}/{} không lấy được ảnh nét: {e}", store.id, ch);
+                err_res(StatusCode::BAD_GATEWAY, &e)
+            }
+        };
+    }
     match app.snap.get(&store, ch).await {
         Ok(buf) => jpeg_response(buf),
         Err(e) => err_res(StatusCode::BAD_GATEWAY, &e),

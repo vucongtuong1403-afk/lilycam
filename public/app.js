@@ -1467,13 +1467,7 @@ async function grabShot() {
     return await new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.92));
   }
   const { id, ch } = state.viewer;
-  for (let i = 0; i < 2; i++) {
-    const res = await fetch(`/api/snap/${encodeURIComponent(id)}/${ch}?t=${Date.now()}`, { credentials: 'same-origin' });
-    if (res.ok) return res.blob();
-    if (i === 0) await new Promise((r) => setTimeout(r, 700));
-    else throw new Error('Đầu ghi chưa trả được khung hình — thử lại sau vài giây');
-  }
-  throw new Error('Chưa có khung hình để chụp');
+  return grabShotOf(id, ch);
 }
 
 const blobToDataURL = (blob) => new Promise((res, rej) => {
@@ -1580,6 +1574,12 @@ async function capSetActive(i) {
       setTimeout(() => URL.revokeObjectURL(url), 5000);
     }
     shot.img = img;
+  }
+  // Ảnh nhoè = phải lùi về snapshot.cgi (352x288) hoặc chỉ có luồng phụ: nói rõ để
+  // người dùng biết mà chụp lại, thay vì lặng lẽ đính ảnh mờ vào biên bản.
+  if (shot.img.naturalWidth && shot.img.naturalWidth < 900 && !shot.warned) {
+    shot.warned = true;
+    toast(`CAM ${shot.ch}: ảnh chỉ ${shot.img.naturalWidth}px — đầu ghi chưa trả luồng chính`, true, 6000);
   }
   const cv = capCanvasEl();
   const maxW = 1500;
@@ -1812,15 +1812,31 @@ function capFillExtraCh(s) {
   if (pick && !pick.hidden) capRenderPick();
 }
 
-/* Chụp khung hình của một ô camera bất kỳ trong cùng cơ sở (góc phụ). */
+/* Chụp khung hình NÉT của một ô camera bất kỳ trong cùng cơ sở.
+   hq=1 lấy khung từ luồng chính (1280x720–1920x1080); /cgi-bin/snapshot.cgi của Dahua
+   chỉ trả 352x288 nên ảnh ghi nhận cũ bị nhoè khi phóng to. Lấy nét thất bại thì vẫn
+   lùi về ảnh snapshot để không mất biên bản, nhưng `capSetActive` sẽ cảnh báo rõ. */
 async function grabShotOf(storeId, ch) {
-  for (let i = 0; i < 2; i++) {
-    const res = await fetch(`/api/snap/${encodeURIComponent(storeId)}/${ch}?t=${Date.now()}`, { credentials: 'same-origin' });
-    if (res.ok) return res.blob();
-    if (i === 0) await new Promise((r) => setTimeout(r, 700));
-    else throw new Error('Đầu ghi chưa trả được khung hình — thử lại sau vài giây');
+  const base = `/api/snap/${encodeURIComponent(storeId)}/${ch}`;
+  let why = '';
+  // 3 lượt: đầu ghi chậm (287 Nguyễn Trãi ~13–20 s) có thể chưa kịp trả khung đầu.
+  for (let i = 0; i < 3; i++) {
+    let res = null;
+    try {
+      res = await fetch(`${base}?hq=1&t=${Date.now()}`, { credentials: 'same-origin' });
+    } catch (e) {
+      why = e.message || 'mất kết nối';
+    }
+    if (res && res.ok) return res.blob();
+    if (res) why = res.status === 502 ? 'đầu ghi không trả khung hình nét' : `máy chủ trả HTTP ${res.status}`;
+    if (i < 2) await new Promise((r) => setTimeout(r, 900));
   }
-  throw new Error('Chưa có khung hình để chụp');
+  for (let i = 0; i < 2; i++) {
+    const res = await fetch(`${base}?t=${Date.now()}`, { credentials: 'same-origin' });
+    if (res.ok) return res.blob();
+    if (i === 0) await new Promise((r) => setTimeout(r, 600));
+  }
+  throw new Error(`CAM ${ch}: ${why || 'không lấy được khung hình'} — thử lại sau vài giây`);
 }
 
 async function openCaptureDialog(s, ch, blob) {
@@ -1920,6 +1936,9 @@ async function captureShot() {
   const btn = $('#captureBtn');
   if (btn && btn.disabled) return;
   if (btn) { btn.disabled = true; btn.classList.add('is-busy'); }
+  // Lấy khung từ luồng chính mất 2–3 s (287 Nguyễn Trãi tới ~20 s) — báo để không
+  // tưởng nút bị treo.
+  toast('Đang lấy ảnh nét từ đầu ghi…', false, 6000);
   try {
     const blob = await grabShot();
     const s = state.stores.find((x) => x.id === id);

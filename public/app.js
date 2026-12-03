@@ -1630,11 +1630,21 @@ function capRenderThumbs() {
         ev.stopPropagation();
         capState.shots.splice(i, 1);
         capSetActive(Math.min(capState.active, capState.shots.length - 1));
+        // ô vừa bỏ trống lại phải quay về danh sách chọn góc
+        capFillExtraCh(state.stores.find((y) => y.id === capState.store) || {});
       });
       cell.append(x);
     }
     box.append(cell);
   });
+  // Nút thêm góc cũng hiện số góc đã chụp và tự tắt khi hết ô camera.
+  const add = $('#capExtraAdd');
+  if (add) {
+    const n = capState.shots.length;
+    add.textContent = n > 1 ? `📷 ＋ Góc chụp (${n})` : '📷 ＋ Góc chụp';
+    const sel = $('#capExtraCh');
+    add.disabled = !sel || !sel.value || !sel.options.length || !Number(sel.value);
+  }
 }
 
 async function capLoadOptions() {
@@ -1670,6 +1680,7 @@ function capFillExtraCh(s) {
   }
   if (!sel.options.length) sel.append(new Option('— hết ô —', ''));
   else if ([...sel.options].some((o) => o.value === String(keep))) sel.value = String(keep);
+  capRenderThumbs();
 }
 
 /* Chụp khung hình của một ô camera bất kỳ trong cùng cơ sở (góc phụ). */
@@ -1694,6 +1705,9 @@ async function openCaptureDialog(s, ch, blob) {
     b.classList.toggle('is-active', b.dataset.tool === 'rect');
   });
   $('#capDesc').value = '';
+  // cuộn về đầu để thấy ngay ảnh + thanh công cụ (nếu lần trước người dùng cuộn xuống)
+  const body = document.querySelector('#capDialog .cap-body');
+  if (body) body.scrollTop = 0;
   $('#capWhere').textContent = s.name + ' · CAM ' + ch;
   $('#capDialog').hidden = false;
   capFillExtraCh(s);
@@ -1703,6 +1717,9 @@ async function openCaptureDialog(s, ch, blob) {
 
 function closeCaptureDialog() {
   $('#capDialog').hidden = true;
+  // Xoá luôn thumbnail của lần chụp trước, tránh mở hộp thoại mới mà thấy ảnh cũ.
+  const box = $('#capThumbs');
+  if (box) box.textContent = '';
   capState.shots = [];
   capState.active = 0;
   capState.drag = null;
@@ -1816,6 +1833,9 @@ document.querySelectorAll('#capDialog .cap-tools [data-tool]').forEach((b) => {
 });
 $('#capUndo').addEventListener('click', () => { const c = capCur(); if (c) c.shapes.pop(); capRedraw(); });
 $('#capClear').addEventListener('click', () => { const c = capCur(); if (c) c.shapes = []; capRedraw(); });
+
+/* Đổi ô camera đang chọn thì bật/tắt nút thêm góc cho khớp. */
+$('#capExtraCh').addEventListener('change', () => capRenderThumbs());
 
 /* Thêm một góc chụp phụ từ ô camera khác trong cùng cơ sở. */
 $('#capExtraAdd').addEventListener('click', async (ev) => {

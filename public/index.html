@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0a0d12">
 <title>LilyCam — Camera cửa hàng</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/styles.css?v=20261203b">
+<link rel="stylesheet" href="/styles.css?v=20261203e">
 </head>
 <body>
 
@@ -368,16 +368,12 @@
           <button class="chip" data-tool="arrow" type="button">➜ Mũi tên chỉ lỗi</button>
           <button class="chip" id="capUndo" type="button">↶ Hoàn tác</button>
           <button class="chip" id="capClear" type="button">Xoá hết</button>
+          <span class="cap-sep"></span>
+          <select id="capExtraCh" class="cap-ch" title="Chọn ô camera để chụp thêm góc"></select>
+          <button class="chip chip-add" id="capExtraAdd" type="button" title="Chụp thêm một góc ảnh khác vào cùng lần ghi nhận này">📷 ＋ Góc chụp</button>
           <span class="cap-tip">Kéo chuột trên ảnh để khoanh vùng lỗi</span>
         </div>
-        <div class="cap-extra">
-          <div class="cap-extra-head">
-            <span class="cap-extra-title">GÓC CHỤP PHỤ</span>
-            <select id="capExtraCh" title="Chọn ô camera để chụp thêm góc"></select>
-            <button class="chip" id="capExtraAdd" type="button">＋ Thêm góc chụp</button>
-          </div>
-          <div class="cap-thumbs" id="capThumbs"></div>
-        </div>
+        <div class="cap-thumbs" id="capThumbs"></div>
       </div>
       <div class="cap-right">
         <div class="cap-quick" id="capQuick">
@@ -480,6 +476,6 @@
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script src="/vendor/hls.light.min.js"></script>
-<script src="/app.js?v=20261203b"></script>
+<script src="/app.js?v=20261203e"></script>
 </body>
 </html>

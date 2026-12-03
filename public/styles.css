@@ -645,10 +645,29 @@ a { color: inherit; text-decoration: none; }
 
 /* Góc chụp phụ: nút nằm ngay trong thanh công cụ của ảnh chính */
 .cap-sep { width: 1px; align-self: stretch; min-height: 20px; background: #22303f; margin: 0 2px; }
-.cap-ch {
-  font: inherit; font-size: 12px; background: #0f1720; color: #e6eef6;
-  border: 1px solid #22303f; border-radius: 8px; padding: 5px 8px; max-width: 128px;
+/* Bảng chọn góc: hiện lưới ảnh xem trước của các ô camera còn trống. */
+.cap-pick { border: 1px solid #22303f; border-radius: 10px; background: #0a1116; padding: 8px 10px; }
+.cap-pick-head { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+.cap-pick-head strong { font-size: 11px; letter-spacing: .05em; color: #a7f3c4; white-space: nowrap; }
+.cap-pick-hint { font-size: 11.5px; color: #6d8298; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.cap-pick-head .chip, .cap-pick-head .btn { white-space: nowrap; flex: 0 0 auto; }
+.cap-pick-grow { flex: 1 1 auto; }
+.cap-pick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 8px; max-height: 232px; overflow-y: auto; padding-right: 4px; }
+.cap-pick-cell {
+  position: relative; padding: 3px; border: 2px solid #22303f; border-radius: 8px;
+  background: #05080b; cursor: pointer; display: flex; flex-direction: column; gap: 3px;
 }
+.cap-pick-cell.is-on { border-color: #a7f3c4; box-shadow: 0 0 0 1px #2b5c3d inset; }
+.cap-pick-cell.is-busy { opacity: .55; }
+.cap-pick-cell canvas { display: block; width: 100%; border-radius: 5px; background: #05080b; }
+.cap-pick-name { font-size: 10px; color: #8ba0b6; text-align: center; }
+.cap-pick-cell.is-on .cap-pick-name { color: #a7f3c4; }
+.cap-pick-badge {
+  position: absolute; top: -6px; right: -6px; min-width: 18px; height: 18px; padding: 0 4px;
+  border-radius: 9px; background: #2b5c3d; color: #d7ffe5; font-size: 11px;
+  display: grid; place-items: center; border: 1px solid #a7f3c4;
+}
+.btn-sm { font-size: 12px; padding: 5px 10px; }
 .chip-add { border-color: #2b5c3d; color: #a7f3c4; }
 .chip-add:hover { background: #14251b; }
 .cap-thumbs { display: flex; flex-wrap: wrap; gap: 8px; max-height: 104px; overflow-y: auto; }

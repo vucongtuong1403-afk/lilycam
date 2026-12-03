@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0a0d12">
 <title>LilyCam — Camera cửa hàng</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/styles.css?v=20261203e">
+<link rel="stylesheet" href="/styles.css?v=20261203i">
 </head>
 <body>
 
@@ -369,11 +369,21 @@
           <button class="chip" id="capUndo" type="button">↶ Hoàn tác</button>
           <button class="chip" id="capClear" type="button">Xoá hết</button>
           <span class="cap-sep"></span>
-          <select id="capExtraCh" class="cap-ch" title="Chọn ô camera để chụp thêm góc"></select>
-          <button class="chip chip-add" id="capExtraAdd" type="button" title="Chụp thêm một góc ảnh khác vào cùng lần ghi nhận này">📷 ＋ Góc chụp</button>
+          <button class="chip chip-add" id="capExtraPick" type="button" title="Chọn thêm góc camera cho cùng lần ghi nhận này">📷 ＋ Góc chụp</button>
           <span class="cap-tip">Kéo chuột trên ảnh để khoanh vùng lỗi</span>
         </div>
         <div class="cap-thumbs" id="capThumbs"></div>
+        <div class="cap-pick" id="capPick" hidden>
+          <div class="cap-pick-head">
+            <strong>CHỌN GÓC CAMERA</strong>
+            <span class="cap-pick-hint" id="capPickHint">Bấm ô để chọn (chọn được nhiều ô)</span>
+            <span class="cap-pick-grow"></span>
+            <button class="chip" id="capPickReload" type="button" title="Chụp lại ảnh xem trước">↻ Làm mới</button>
+            <button class="btn btn-primary btn-sm" id="capPickAdd" type="button">Chụp góc đã chọn</button>
+            <button class="chip" id="capPickClose" type="button">Đóng</button>
+          </div>
+          <div class="cap-pick-grid" id="capPickGrid"></div>
+        </div>
       </div>
       <div class="cap-right">
         <div class="cap-quick" id="capQuick">
@@ -476,6 +486,6 @@
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script src="/vendor/hls.light.min.js"></script>
-<script src="/app.js?v=20261203e"></script>
+<script src="/app.js?v=20261203i"></script>
 </body>
 </html>

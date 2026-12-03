@@ -1637,13 +1637,13 @@ function capRenderThumbs() {
     }
     box.append(cell);
   });
-  // Nút thêm góc cũng hiện số góc đã chụp và tự tắt khi hết ô camera.
-  const add = $('#capExtraAdd');
+  // Nút góc chụp hiện số góc đã có; hết ô camera thì mờ đi.
+  const add = $('#capExtraPick');
   if (add) {
     const n = capState.shots.length;
     add.textContent = n > 1 ? `📷 ＋ Góc chụp (${n})` : '📷 ＋ Góc chụp';
-    const sel = $('#capExtraCh');
-    add.disabled = !sel || !sel.value || !sel.options.length || !Number(sel.value);
+    const s = state.stores.find((x) => x.id === capState.store) || {};
+    add.disabled = camList(s).filter((c) => !capUsedCh().has(c)).length === 0;
   }
 }
 
@@ -1667,20 +1667,149 @@ async function capLoadOptions() {
   return capState.options;
 }
 
-/* Ô camera còn trống để thêm góc chụp phụ (bỏ những ô đã chụp). */
-function capFillExtraCh(s) {
-  const sel = $('#capExtraCh');
-  if (!sel) return;
-  const used = new Set(capState.shots.map((x) => Number(x.ch)));
-  const keep = Number(sel.value);
-  sel.textContent = '';
-  for (const c of camList(s || {})) {
-    if (used.has(c)) continue;
-    sel.append(new Option('CAM ' + c, String(c)));
+/* Bảng chọn góc: lưới ảnh xem trước của các ô camera CHƯA chụp trong cùng cơ sở.
+   Bấm 1 ô để chọn/bỏ chọn, chọn nhiều ô rồi bấm "Chụp góc đã chọn" một lần. */
+const capPickSel = new Set();
+const capPickCache = new Map(); // ch -> dataURL ảnh xem trước
+let capPickGen = 0; // chống 2 lần vẽ lưới chồng nhau sinh ô trùng
+
+function capUsedCh() {
+  return new Set(capState.shots.map((x) => Number(x.ch)));
+}
+
+/* Tải ảnh xem trước cho một ô; lỗi thì trả null để ô hiện "không có tín hiệu". */
+async function capPickThumb(storeId, ch, force) {
+  const key = storeId + ':' + ch;
+  if (!force && capPickCache.has(key)) return capPickCache.get(key);
+  try {
+    const res = await fetch(`/api/snap/${encodeURIComponent(storeId)}/${ch}?t=${Date.now()}`, { credentials: 'same-origin' });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    await new Promise((ok, bad) => { img.onload = ok; img.onerror = bad; img.src = url; });
+    const cv = document.createElement('canvas');
+    cv.width = 160;
+    cv.height = Math.max(90, Math.round(160 * (img.naturalHeight || 9) / (img.naturalWidth || 16)));
+    cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+    URL.revokeObjectURL(url);
+    const data = cv.toDataURL('image/jpeg', 0.6);
+    capPickCache.set(key, data);
+    return data;
+  } catch {
+    return null;
   }
-  if (!sel.options.length) sel.append(new Option('— hết ô —', ''));
-  else if ([...sel.options].some((o) => o.value === String(keep))) sel.value = String(keep);
+}
+
+/* Vẽ lưới chọn góc; ô đã chụp thì không hiện (đã có trong dải thumbnail). */
+async function capRenderPick(force) {
+  const grid = $('#capPickGrid');
+  if (!grid) return;
+  const gen = ++capPickGen;
+  const s = state.stores.find((x) => x.id === capState.store) || {};
+  const used = capUsedCh();
+  const list = camList(s).filter((c) => !used.has(c));
+  grid.textContent = '';
+  if (!list.length) {
+    const empty = document.createElement('p');
+    empty.className = 'cap-note';
+    empty.textContent = 'Cơ sở này chỉ có một ô camera — không còn góc nào để chọn thêm.';
+    grid.append(empty);
+    $('#capPickAdd').disabled = true;
+    return;
+  }
+  for (const ch of list) {
+    const cell = document.createElement('div');
+    cell.className = 'cap-pick-cell is-busy';
+    const cv = document.createElement('canvas');
+    cv.width = 160;
+    cv.height = 90;
+    const name = document.createElement('span');
+    name.className = 'cap-pick-name';
+    name.textContent = 'CAM ' + ch;
+    cell.append(cv, name);
+    cell.addEventListener('click', () => {
+      if (cell.classList.contains('is-busy')) return;
+      if (capPickSel.has(ch)) capPickSel.delete(ch);
+      else capPickSel.add(ch);
+      cell.classList.toggle('is-on', capPickSel.has(ch));
+      let badge = cell.querySelector('.cap-pick-badge');
+      if (capPickSel.has(ch)) {
+        const order = [...capPickSel].indexOf(ch) + 1;
+        if (!badge) { badge = document.createElement('span'); badge.className = 'cap-pick-badge'; cell.append(badge); }
+        badge.textContent = String(order);
+      } else if (badge) badge.remove();
+      capPickSyncButton();
+    });
+    grid.append(cell);
+    const data = await capPickThumb(capState.store, ch, force);
+    if (gen !== capPickGen) return; // lượt vẽ mới đã thay thế
+    cell.classList.remove('is-busy');
+    if (data) {
+      const img = new Image();
+      await new Promise((ok) => { img.onload = ok; img.onerror = ok; img.src = data; });
+      const c2 = cv.getContext('2d');
+      c2.drawImage(img, 0, 0, cv.width, cv.height);
+    } else {
+      name.textContent = 'CAM ' + ch + ' · không tín hiệu';
+    }
+  }
+  capPickSyncButton();
+}
+
+function capPickSyncButton() {
+  const b = $('#capPickAdd');
+  if (!b) return;
+  const n = capPickSel.size;
+  b.textContent = n ? `Chụp ${n} góc đã chọn` : 'Chụp góc đã chọn';
+  b.disabled = !n;
+}
+
+/* Bật/tắt bảng chọn góc. */
+async function capTogglePick(show) {
+  const box = $('#capPick');
+  if (!box) return;
+  const next = typeof show === 'boolean' ? show : box.hidden;
+  box.hidden = !next;
+  if (!next) return;
+  capPickSel.clear();
+  capRenderPick();
+}
+
+/* Chụp tất cả ô đã chọn thành góc phụ của lần ghi nhận này. */
+async function capConfirmPick() {
+  const add = $('#capPickAdd');
+  if (!add || add.disabled || !capPickSel.size) return;
+  const picked = [...capPickSel];
+  add.disabled = true;
+  add.textContent = 'Đang chụp…';
+  let ok = 0;
+  for (const ch of picked) {
+    try {
+      const blob = await grabShotOf(capState.store, ch);
+      capState.shots.push({ ch, blob, img: null, shapes: [] });
+      // nạp ảnh ngay cho từng góc: lúc gửi cần shot.img để vẽ nét
+      await capSetActive(capState.shots.length - 1);
+      ok++;
+    } catch (e) {
+      capState.shots = capState.shots.filter((s) => s.ch !== ch || s.img);
+      toast(`CAM ${ch}: ${e.message || 'không chụp được'}`, true);
+    }
+  }
+  capPickSel.clear();
+  capFillExtraCh(state.stores.find((x) => x.id === capState.store) || {});
+  add.textContent = 'Chụp góc đã chọn';
+  if (ok) toast(`Đã thêm ${ok} góc chụp`);
+  // còn ô trống thì giữ bảng mở để chọn tiếp
+  const left = camList(state.stores.find((x) => x.id === capState.store) || {}).filter((c) => !capUsedCh().has(c));
+  if (!left.length) $('#capPick').hidden = true;
+}
+
+/* Giữ lại tên cũ để chỗ khác gọi không vỡ: chỉ đồng bộ nút và dải thumbnail. */
+function capFillExtraCh(s) {
   capRenderThumbs();
+  const pick = $('#capPick');
+  if (pick && !pick.hidden) capRenderPick();
 }
 
 /* Chụp khung hình của một ô camera bất kỳ trong cùng cơ sở (góc phụ). */
@@ -1727,6 +1856,7 @@ function closeCaptureDialog() {
 
 /* Vẽ nét của từng góc lên đúng ảnh gốc của góc đó rồi xuất JPEG. */
 function capRenderShot(shot) {
+  if (!shot.img) throw new Error('Góc CAM ' + shot.ch + ' chưa nạp xong ảnh — thử lại');
   const cv = document.createElement('canvas');
   cv.width = shot.img.naturalWidth || 960;
   cv.height = shot.img.naturalHeight || 540;
@@ -1834,27 +1964,14 @@ document.querySelectorAll('#capDialog .cap-tools [data-tool]').forEach((b) => {
 $('#capUndo').addEventListener('click', () => { const c = capCur(); if (c) c.shapes.pop(); capRedraw(); });
 $('#capClear').addEventListener('click', () => { const c = capCur(); if (c) c.shapes = []; capRedraw(); });
 
-/* Đổi ô camera đang chọn thì bật/tắt nút thêm góc cho khớp. */
-$('#capExtraCh').addEventListener('change', () => capRenderThumbs());
-
-/* Thêm một góc chụp phụ từ ô camera khác trong cùng cơ sở. */
-$('#capExtraAdd').addEventListener('click', async (ev) => {
-  const btn = ev.currentTarget;
-  const chSel = $('#capExtraCh');
-  const ch = Number(chSel && chSel.value);
-  if (!ch || btn.disabled) return toast('Không còn ô camera để thêm', true);
-  btn.disabled = true;
-  try {
-    const blob = await grabShotOf(capState.store, ch);
-    capState.shots.push({ ch, blob, img: null, shapes: [] });
-    await capSetActive(capState.shots.length - 1);
-    const s = state.stores.find((x) => x.id === capState.store);
-    capFillExtraCh(s || {});
-  } catch (e) {
-    toast(e.message || 'Không chụp được góc phụ', true);
-  } finally {
-    btn.disabled = false;
-  }
+/* Mở bảng chọn góc camera (bấm 1 lần, chọn nhiều ô, chụp 1 lượt). */
+$('#capExtraPick').addEventListener('click', () => capTogglePick());
+$('#capPickClose').addEventListener('click', () => capTogglePick(false));
+$('#capPickAdd').addEventListener('click', () => capConfirmPick());
+$('#capPickReload').addEventListener('click', () => {
+  capPickCache.clear();
+  capPickSel.clear();
+  capRenderPick(true);
 });
 
 (() => {

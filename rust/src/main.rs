@@ -8,7 +8,7 @@ mod netsdk;
 
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -282,6 +282,9 @@ async fn main() {
         .route("/api/capture", post(api_capture))
         .route("/hls/{profile}/{store}/{ch}/{file}", get(api_hls))
         .fallback(get(static_or_404))
+        // Một lần ghi nhận có thể kèm nhiều góc chụp (JPEG ~1500 px). Mặc định axum chỉ
+        // nhận 2 MB nên 3–4 góc là bị chặn; nâng lên 24 MB.
+        .layer(DefaultBodyLimit::max(24 * 1024 * 1024))
         .with_state(app.clone());
 
     let addr: SocketAddr = format!("{host}:{port}").parse().expect("địa chỉ không hợp lệ");

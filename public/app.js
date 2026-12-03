@@ -1500,21 +1500,26 @@ async function saveShot() {
 }
 
 /* ---------------- Chụp ảnh → hộp thoại ghi lỗi → Giám sát tháng ---------------- */
-const capState = { blob: null, img: null, shapes: [], tool: 'rect', drag: null, store: null, ch: null, options: null };
+/* Mỗi lần chụp là một "góc": ảnh + nét vẽ riêng. Góc 0 là ảnh chính (ô đang xem),
+   các góc phụ lấy từ ô camera khác của cùng cơ sở. Nét vẽ lưu theo toạ độ chuẩn hoá 0..1
+   nên ảnh góc phụ có kích thước khác vẫn khoanh đúng chỗ. */
+const capState = { shots: [], active: 0, img: null, shapes: [], tool: 'rect', drag: null, store: null, ch: null, options: null };
 
 function capCanvasEl() { return $('#capCanvas'); }
+function capCur() { return capState.shots[capState.active] || null; }
 
 function capDrawShape(ctx, s) {
-  const x = Math.min(s.x1, s.x2);
-  const y = Math.min(s.y1, s.y2);
-  const w = Math.abs(s.x2 - s.x1);
-  const h = Math.abs(s.y2 - s.y1);
+  const W = ctx.canvas.width, H = ctx.canvas.height;
+  const x1 = s.x1 * W, y1 = s.y1 * H, x2 = s.x2 * W, y2 = s.y2 * H;
+  const x = Math.min(x1, x2);
+  const y = Math.min(y1, y2);
+  const w = Math.abs(x2 - x1);
+  const h = Math.abs(y2 - y1);
   if (w < 3 || h < 3) return;
   if (s.type === 'arrow') {
     // mũi tên: thân + 2 cánh, đầu nhọn ở điểm kéo tới
-    const x1 = s.x1, y1 = s.y1, x2 = s.x2, y2 = s.y2;
     const ang = Math.atan2(y2 - y1, x2 - x1);
-    const head = Math.max(18, ctx.canvas.width / 34);
+    const head = Math.max(18, W / 34);
     ctx.beginPath();
     ctx.moveTo(x1, y1);
     ctx.lineTo(x2, y2);
@@ -1538,24 +1543,98 @@ function capRedraw() {
   if (!cv || !cv.width) return;
   const ctx = cv.getContext('2d');
   ctx.clearRect(0, 0, cv.width, cv.height);
-  if (capState.img) ctx.drawImage(capState.img, 0, 0, cv.width, cv.height);
+  const cur = capCur();
+  if (cur && cur.img) ctx.drawImage(cur.img, 0, 0, cv.width, cv.height);
   const lw = Math.max(3, Math.round(cv.width / 320));
   ctx.lineWidth = lw;
   ctx.strokeStyle = '#ff3b30';
   ctx.shadowColor = 'rgba(0,0,0,.6)';
   ctx.shadowBlur = lw;
-  for (const s of capState.shapes) capDrawShape(ctx, s);
+  for (const s of (cur ? cur.shapes : [])) capDrawShape(ctx, s);
   if (capState.drag) capDrawShape(ctx, capState.drag);
   ctx.shadowBlur = 0;
 }
 
+/* Toạ độ chuẩn hoá 0..1 để nét vẽ của góc này không lệch khi ảnh khác kích thước. */
 function capPoint(e) {
   const cv = capCanvasEl();
   const r = cv.getBoundingClientRect();
   return {
-    x: (e.clientX - r.left) * (cv.width / r.width),
-    y: (e.clientY - r.top) * (cv.height / r.height),
+    x: (e.clientX - r.left) / (r.width || 1),
+    y: (e.clientY - r.top) / (r.height || 1),
   };
+}
+
+/* Gắn một góc chụp vào canvas: nạp ảnh, đặt kích thước canvas theo ảnh của góc đang chọn. */
+async function capSetActive(i) {
+  if (!capState.shots[i]) return;
+  capState.active = i;
+  capState.drag = null;
+  const shot = capState.shots[i];
+  if (!shot.img) {
+    const url = URL.createObjectURL(shot.blob);
+    const img = new Image();
+    try {
+      await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; });
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    }
+    shot.img = img;
+  }
+  const cv = capCanvasEl();
+  const maxW = 1500;
+  const nw = shot.img.naturalWidth || 960;
+  const nh = shot.img.naturalHeight || 540;
+  const k = Math.min(1, maxW / nw);
+  cv.width = Math.max(320, Math.round(nw * k));
+  cv.height = Math.max(180, Math.round(nh * k));
+  capRedraw();
+  capRenderThumbs();
+}
+
+/* Danh sách góc chụp dưới canvas: bấm để chuyển góc đang vẽ, bấm ✕ để bỏ góc. */
+function capRenderThumbs() {
+  const box = $('#capThumbs');
+  if (!box) return;
+  box.textContent = '';
+  capState.shots.forEach((shot, i) => {
+    const cell = document.createElement('div');
+    cell.className = 'cap-thumb' + (i === capState.active ? ' is-active' : '');
+    const canvas = document.createElement('canvas');
+    canvas.width = 96;
+    canvas.height = 54;
+    if (shot.img) {
+      const c2 = canvas.getContext('2d');
+      c2.drawImage(shot.img, 0, 0, canvas.width, canvas.height);
+      c2.lineWidth = 1.5;
+      c2.strokeStyle = '#ff3b30';
+      const sx = canvas.width, sy = canvas.height;
+      for (const s of shot.shapes) {
+        const x = Math.min(s.x1, s.x2) * sx, y = Math.min(s.y1, s.y2) * sy;
+        const w = Math.abs(s.x2 - s.x1) * sx, h = Math.abs(s.y2 - s.y1) * sy;
+        c2.strokeRect(x, y, Math.max(1, w), Math.max(1, h));
+      }
+    }
+    const label = document.createElement('span');
+    label.className = 'cap-thumb-label';
+    label.textContent = 'CAM ' + shot.ch;
+    cell.append(canvas, label);
+    cell.addEventListener('click', () => { if (i !== capState.active) capSetActive(i); });
+    if (i > 0) {
+      const x = document.createElement('button');
+      x.type = 'button';
+      x.className = 'cap-thumb-x';
+      x.title = 'Bỏ góc chụp này';
+      x.textContent = '✕';
+      x.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        capState.shots.splice(i, 1);
+        capSetActive(Math.min(capState.active, capState.shots.length - 1));
+      });
+      cell.append(x);
+    }
+    box.append(cell);
+  });
 }
 
 async function capLoadOptions() {
@@ -1578,8 +1657,35 @@ async function capLoadOptions() {
   return capState.options;
 }
 
+/* Ô camera còn trống để thêm góc chụp phụ (bỏ những ô đã chụp). */
+function capFillExtraCh(s) {
+  const sel = $('#capExtraCh');
+  if (!sel) return;
+  const used = new Set(capState.shots.map((x) => Number(x.ch)));
+  const keep = Number(sel.value);
+  sel.textContent = '';
+  for (const c of camList(s || {})) {
+    if (used.has(c)) continue;
+    sel.append(new Option('CAM ' + c, String(c)));
+  }
+  if (!sel.options.length) sel.append(new Option('— hết ô —', ''));
+  else if ([...sel.options].some((o) => o.value === String(keep))) sel.value = String(keep);
+}
+
+/* Chụp khung hình của một ô camera bất kỳ trong cùng cơ sở (góc phụ). */
+async function grabShotOf(storeId, ch) {
+  for (let i = 0; i < 2; i++) {
+    const res = await fetch(`/api/snap/${encodeURIComponent(storeId)}/${ch}?t=${Date.now()}`, { credentials: 'same-origin' });
+    if (res.ok) return res.blob();
+    if (i === 0) await new Promise((r) => setTimeout(r, 700));
+    else throw new Error('Đầu ghi chưa trả được khung hình — thử lại sau vài giây');
+  }
+  throw new Error('Chưa có khung hình để chụp');
+}
+
 async function openCaptureDialog(s, ch, blob) {
-  capState.shapes = [];
+  capState.shots = [{ ch, blob, img: null, shapes: [] }];
+  capState.active = 0;
   capState.drag = null;
   capState.tool = 'rect';
   capState.store = s.id;
@@ -1590,46 +1696,52 @@ async function openCaptureDialog(s, ch, blob) {
   $('#capDesc').value = '';
   $('#capWhere').textContent = s.name + ' · CAM ' + ch;
   $('#capDialog').hidden = false;
-
-  const url = URL.createObjectURL(blob);
-  const img = new Image();
-  try {
-    await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; });
-  } finally {
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-  }
-  capState.img = img;
-  const cv = capCanvasEl();
-  const maxW = 1500;
-  const k = Math.min(1, maxW / (img.naturalWidth || maxW));
-  cv.width = Math.max(320, Math.round((img.naturalWidth || 960) * k));
-  cv.height = Math.max(180, Math.round((img.naturalHeight || 540) * k));
-  capRedraw();
+  capFillExtraCh(s);
+  await capSetActive(0);
   capLoadOptions();
 }
 
 function closeCaptureDialog() {
   $('#capDialog').hidden = true;
-  capState.shapes = [];
+  capState.shots = [];
+  capState.active = 0;
   capState.drag = null;
-  capState.img = null;
+}
+
+/* Vẽ nét của từng góc lên đúng ảnh gốc của góc đó rồi xuất JPEG. */
+function capRenderShot(shot) {
+  const cv = document.createElement('canvas');
+  cv.width = shot.img.naturalWidth || 960;
+  cv.height = shot.img.naturalHeight || 540;
+  const ctx = cv.getContext('2d');
+  ctx.drawImage(shot.img, 0, 0, cv.width, cv.height);
+  const lw = Math.max(3, Math.round(cv.width / 320));
+  ctx.lineWidth = lw;
+  ctx.strokeStyle = '#ff3b30';
+  ctx.shadowColor = 'rgba(0,0,0,.6)';
+  ctx.shadowBlur = lw;
+  for (const s of shot.shapes) capDrawShape(ctx, s);
+  ctx.shadowBlur = 0;
+  return cv.toDataURL('image/jpeg', 0.92);
 }
 
 async function submitCaptureDialog() {
   const btn = $('#capSend');
   if (btn.disabled) return;
   const cv = capCanvasEl();
-  if (!cv.width) return toast('Chưa có ảnh', true);
+  if (!cv.width || !capState.shots.length) return toast('Chưa có ảnh', true);
   // mở tab ngay trong thao tác bấm để trình duyệt không chặn popup
   const tab = window.open('', '_blank');
   btn.disabled = true;
   try {
+    const images = capState.shots.map((shot) => ({ ch: shot.ch, image: capRenderShot(shot) }));
     const out = await api('/api/capture', {
       method: 'POST',
       body: JSON.stringify({
         store: capState.store,
-        ch: capState.ch,
-        image: cv.toDataURL('image/jpeg', 0.92),
+        ch: images[0].ch,
+        image: images[0].image,
+        images,
         category: $('#capCategory').value || capState.pickedCat || '',
         item: $('#capItem').value,
         desc: $('#capDesc').value.trim(),
@@ -1702,8 +1814,28 @@ document.querySelectorAll('#capDialog .cap-tools [data-tool]').forEach((b) => {
     });
   });
 });
-$('#capUndo').addEventListener('click', () => { capState.shapes.pop(); capRedraw(); });
-$('#capClear').addEventListener('click', () => { capState.shapes = []; capRedraw(); });
+$('#capUndo').addEventListener('click', () => { const c = capCur(); if (c) c.shapes.pop(); capRedraw(); });
+$('#capClear').addEventListener('click', () => { const c = capCur(); if (c) c.shapes = []; capRedraw(); });
+
+/* Thêm một góc chụp phụ từ ô camera khác trong cùng cơ sở. */
+$('#capExtraAdd').addEventListener('click', async (ev) => {
+  const btn = ev.currentTarget;
+  const chSel = $('#capExtraCh');
+  const ch = Number(chSel && chSel.value);
+  if (!ch || btn.disabled) return toast('Không còn ô camera để thêm', true);
+  btn.disabled = true;
+  try {
+    const blob = await grabShotOf(capState.store, ch);
+    capState.shots.push({ ch, blob, img: null, shapes: [] });
+    await capSetActive(capState.shots.length - 1);
+    const s = state.stores.find((x) => x.id === capState.store);
+    capFillExtraCh(s || {});
+  } catch (e) {
+    toast(e.message || 'Không chụp được góc phụ', true);
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 (() => {
   const cv = capCanvasEl();
@@ -1724,7 +1856,9 @@ $('#capClear').addEventListener('click', () => { capState.shapes = []; capRedraw
     if (!capState.drag) return;
     const s = capState.drag;
     capState.drag = null;
-    if (Math.abs(s.x2 - s.x1) > 4 && Math.abs(s.y2 - s.y1) > 4) capState.shapes.push(s);
+    // toạ độ đã chuẩn hoá 0..1 nên ngưỡng 4 px đổi thành ~0,6 % cạnh ảnh
+    const cur = capCur();
+    if (cur && Math.abs(s.x2 - s.x1) > 0.008 && Math.abs(s.y2 - s.y1) > 0.008) cur.shapes.push(s);
     capRedraw();
   };
   cv.addEventListener('pointerup', end);

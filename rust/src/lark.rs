@@ -479,16 +479,41 @@ impl Lark {
         let img = v.get("image").and_then(|x| x.as_str()).unwrap_or("");
         let store = match app.store(store_id) { Some(s) => s.clone(), None => return json!({ "error": "Không có cơ sở này" }) };
         if !(1..=64).contains(&ch) { return json!({ "ok": false, "error": "Kênh không hợp lệ" }); }
-        let b64 = img.split_once("base64,").map(|(_, b)| b).unwrap_or("");
-        let buf = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).unwrap_or_default();
-        if buf.len() < 1024 { return json!({ "ok": false, "error": "Ảnh không hợp lệ (chỉ nhận JPEG)" }); }
+        // Một lần ghi nhận có thể kèm nhiều góc chụp (images). Không gửi images thì
+        // dùng ảnh đơn như trước — client cũ vẫn chạy được.
+        let mut shots: Vec<(u64, Vec<u8>)> = Vec::new();
+        if let Some(list) = v.get("images").and_then(|x| x.as_array()) {
+            for it in list {
+                let c = it.get("ch").and_then(|x| x.as_u64()).unwrap_or(ch);
+                let s = it.get("image").and_then(|x| x.as_str()).unwrap_or("");
+                let b64 = s.split_once("base64,").map(|(_, b)| b).unwrap_or("");
+                let buf = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).unwrap_or_default();
+                if buf.len() >= 1024 && (1..=64).contains(&c) { shots.push((c, buf)); }
+            }
+        }
+        if shots.is_empty() {
+            let b64 = img.split_once("base64,").map(|(_, b)| b).unwrap_or("");
+            let buf = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).unwrap_or_default();
+            if buf.len() < 1024 { return json!({ "ok": false, "error": "Ảnh không hợp lệ (chỉ nhận JPEG)" }); }
+            shots.push((ch, buf));
+        }
         let now = Dt::now();
         let day = format!("{:04}-{:02}-{:02}", now.y, now.m, now.d);
         let dir = app.data.join("captures").join(&day);
         let _ = std::fs::create_dir_all(&dir);
-        let name = format!("{}-cam{}-{:02}{:02}{:02}.jpg", store.id.replace(|c: char| !c.is_alphanumeric() && c != '-', "_"), ch, now.hh, now.mm, now.ss);
-        let file = dir.join(&name);
-        if std::fs::write(&file, &buf).is_err() { return json!({ "ok": false, "error": "Không lưu được ảnh" }); }
+        let slug = store.id.replace(|c: char| !c.is_alphanumeric() && c != '-', "_");
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        for (i, (c, buf)) in shots.iter().enumerate() {
+            // nhiều góc chụp cùng giây thì thêm hậu tố -2, -3… để không ghi đè
+            let suffix = if i == 0 { String::new() } else { format!("-{}", i + 1) };
+            let name = format!("{}-cam{}-{:02}{:02}{:02}{}.jpg", slug, c, now.hh, now.mm, now.ss, suffix);
+            let file = dir.join(&name);
+            match std::fs::write(&file, buf) {
+                Ok(_) => files.push(file),
+                Err(_) => return json!({ "ok": false, "error": "Không lưu được ảnh" }),
+            }
+        }
+        let name = files.first().map(|f| f.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_default();
 
         let week = week_of_month(now);
         let mut fields = serde_json::Map::new();
@@ -559,10 +584,16 @@ impl Lark {
                     "warning": format!("Chưa gửi được lên Lark ({why})") });
             }
         };
-        let _ = self.run(vec!["base".into(), "+record-upload-attachment".into(), "--base-token".into(), self.base_token.clone(),
-            "--table-id".into(), self.table_id.clone(), "--record-id".into(), record_id.clone(),
-            "--field-id".into(), self.photo_field.clone(), "--file".into(), file.to_string_lossy().to_string(),
-            "--as".into(), "user".into()], Duration::from_secs(120)).await;
+        // Đính nhiều góc chụp trong MỘT lần upload: lark-cli nhận --file lặp lại và
+        // gộp hết vào cùng ô "HÌNH ẢNH SỰ CỐ".
+        let mut up = vec!["base".to_string(), "+record-upload-attachment".to_string(),
+            "--base-token".to_string(), self.base_token.clone(),
+            "--table-id".to_string(), self.table_id.clone(), "--record-id".to_string(), record_id.clone(),
+            "--field-id".to_string(), self.photo_field.clone()];
+        for f in &files { up.push("--file".to_string()); up.push(f.to_string_lossy().to_string()); }
+        up.push("--as".to_string());
+        up.push("user".to_string());
+        let _ = self.run(up, Duration::from_secs(120 * files.len().max(1) as u64)).await;
         let url = self.base_url.as_ref().map(|b| match self.view_of(&store.id) {
             Some(v) => format!("{b}?table={}&view={v}", self.table_id),
             None => format!("{b}?table={}", self.table_id),

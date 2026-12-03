@@ -1456,18 +1456,32 @@ $('#pbLive').addEventListener('click', () => {
 
 $('#soundBtn').addEventListener('click', toggleSound);
 
-/* Lấy khung hình hiện tại: ưu tiên khung đang phát (video), không có thì lấy ảnh JPEG mới nhất */
+/* Lấy khung hình NÉT NHẤT cho ô đang xem.
+   Thứ tự: (1) khung từ luồng chính của đầu ghi — 1280x720…1920x1080, đúng thứ cần để
+   khoanh lỗi; (2) khung đang phát trên trình duyệt — chỉ 560–960 px vì lưới phải hạ độ
+   phân giải cho nhẹ CPU, chụp ra sẽ nhoè khi phóng to. */
 async function grabShot() {
+  const { id, ch } = state.viewer;
+  let why = '';
+  if (id && ch) {
+    try {
+      return await grabShotOf(id, ch);
+    } catch (e) {
+      why = e.message || 'đầu ghi không trả khung hình nét';
+    }
+  }
   const video = $('#playerVideo');
   if (video && !video.hidden && video.videoWidth) {
     const cv = document.createElement('canvas');
     cv.width = video.videoWidth;
     cv.height = video.videoHeight;
     cv.getContext('2d').drawImage(video, 0, 0, cv.width, cv.height);
-    return await new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.92));
+    const blob = await new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.92));
+    // Lưới camera phát ở 560–960 px nên khung này nhoè hơn luồng chính — nói rõ.
+    toast(`Ảnh tạm ${cv.width}x${cv.height}px (${why}) — chụp lại sau vài giây để lấy nét`, true, 6000);
+    return blob;
   }
-  const { id, ch } = state.viewer;
-  return grabShotOf(id, ch);
+  throw new Error(why || 'Chưa có khung hình để chụp');
 }
 
 const blobToDataURL = (blob) => new Promise((res, rej) => {

@@ -948,7 +948,16 @@ async fn probe_rtsp_app(app: &Arc<App>, s: &Store, ch: u32) -> Probe {
     let r = probe_rtsp(&app.ffmpeg, s, ch).await;
     match r {
         Probe::Ok => { app.hls.clear_auth_fail(&s.id); Probe::Ok }
-        Probe::AuthFail => { app.hls.add_auth_strike(&s.id); Probe::AuthFail }
+        Probe::AuthFail => {
+            // RTSP trả 401 KHÔNG đồng nghĩa sai mật khẩu: Dahua cũng trả 401 khi đầu ghi
+            // đang bận, đã chạm trần phiên, hoặc kênh vừa bị đóng. Hỏi thêm một câu
+            // Digest cho chắc rồi mới tính là một lần sai — nếu không, một lần quá tải
+            // làm cả lưới nghỉ 30 phút oan (đã xảy ra với lily-home).
+            match crate::dahua::auth_state(s).await {
+                crate::dahua::AuthState::Rejected => { app.hls.add_auth_strike(&s.id); Probe::AuthFail }
+                _ => Probe::Dead,
+            }
+        }
         Probe::Dead => Probe::Dead,
     }
 }
@@ -1019,48 +1028,48 @@ fn spawn_health(app: Arc<App>) {
                         let mut cands: Vec<u32> = Vec::new();
                         if let Some(k) = known { if list.contains(&k) { cands.push(k); } }
                         for c in list.iter().take(4) { if !cands.contains(c) { cands.push(*c); } }
-                        let mut auth_bad = false;
                         for cand in cands.iter().take(4) {
                             match probe_rtsp(&ff, &st, *cand).await {
                                 Probe::Ok => { ch = *cand; ok = true; break; }
-                                Probe::AuthFail => { auth_bad = true; break; }
+                                // 401 ở đây chưa đủ kết luận (xem khối Digest bên dưới):
+                                // dừng thử tiếp nhưng vẫn để Digest quyết định.
+                                Probe::AuthFail => break,
                                 Probe::Dead => {}
                             }
                         }
                         let mut why = "";
+                        // Hỏi thẳng đầu ghi bằng Digest khi không ra hình: phân biệt
+                        // "sai mật khẩu" với "kênh trống / đầu ghi bận". Chỉ nhánh từ chối
+                        // xác thực mới được phép chặn phiên và cộng lần sai.
+                        let digest = if st.host.trim().is_empty() {
+                            crate::dahua::AuthState::Unreachable
+                        } else {
+                            crate::dahua::auth_state(&st).await
+                        };
                         if ok {
                             app_hls.unblock_store(&st.id);
                             app_hls.clear_auth_fail(&st.id);
                             app_hls.set_alive_channel(&st.id, ch);
+                        } else if digest == crate::dahua::AuthState::Ok {
+                            // Mật khẩu vẫn đúng: cơ sở còn sống, chỉ là kênh thử chưa có
+                            // hình. Không chặn phiên (nếu không cả lưới báo "Không có
+                            // tín hiệu" 3 phút — đã xảy ra với lily-home).
+                            app_hls.unblock_store(&st.id);
+                            app_hls.clear_auth_fail(&st.id);
+                            why = "Mật khẩu đúng nhưng chưa lấy được hình (kênh trống / đầu ghi bận)";
+                        } else if st.host.trim().is_empty() {
+                            app_hls.block_store(&st.id);
+                            why = "Chưa có DDNS/địa chỉ (chỉ có số serial)";
+                        } else if digest == crate::dahua::AuthState::Rejected {
+                            app_hls.block_store(&st.id);
+                            if app_hls.add_auth_strike(&st.id) {
+                                why = "Sai mật khẩu hoặc đầu ghi đang khoá tài khoản";
+                            } else {
+                                why = "Đầu ghi từ chối đăng nhập — sẽ thử lại ở vòng sau";
+                            }
                         } else {
                             app_hls.block_store(&st.id);
-                            if st.host.trim().is_empty() {
-                                why = "Chưa có DDNS/địa chỉ (chỉ có số serial)";
-                            } else if auth_bad {
-                                // 401 từ chính ffmpeg: chắc chắn sai mật khẩu hoặc đang bị khoá.
-                                if app_hls.add_auth_strike(&st.id) {
-                                    why = "Sai mật khẩu hoặc đầu ghi đang khoá tài khoản";
-                                } else {
-                                    why = "Đầu ghi từ chối đăng nhập — sẽ thử lại ở vòng sau";
-                                }
-                            } else {
-                                // Không có 401: hỏi thêm 1 câu Digest để chắc đây là mất kết nối.
-                                match crate::dahua::auth_state(&st).await {
-                                    crate::dahua::AuthState::Rejected => {
-                                        if app_hls.add_auth_strike(&st.id) {
-                                            why = "Sai mật khẩu hoặc đầu ghi đang khoá tài khoản";
-                                        } else {
-                                            why = "Đầu ghi từ chối đăng nhập — sẽ thử lại ở vòng sau";
-                                        }
-                                    }
-                                    crate::dahua::AuthState::Ok => {
-                                        why = "Mật khẩu đúng nhưng chưa lấy được hình (kênh trống / đầu ghi bận)";
-                                    }
-                                    crate::dahua::AuthState::Unreachable => {
-                                        why = "Không kết nối được (mất điện / mất mạng / đổi IP)";
-                                    }
-                                }
-                            }
+                            why = "Không kết nối được (mất điện / mất mạng / đổi IP)";
                         }
                         json!({ "id": st.id, "name": st.name, "ch": ch, "ok": ok, "why": why,
                             "at": crate::auth::now_ms() })

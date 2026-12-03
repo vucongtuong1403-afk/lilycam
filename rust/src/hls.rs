@@ -525,11 +525,14 @@ impl Hls {
             if !why.is_empty() {
                 println!("[hls] lỗi {key}: {}", why.into_iter().rev().collect::<Vec<_>>().join(" | "));
             }
-            // ffmpeg báo 401 = sai mật khẩu/khoá tài khoản. Đếm để cả lưới ngừng spawn
-            // ffmpeg cho cơ sở này (mỗi ffmpeg là một lần đăng nhập, 5 lần là khoá 300 s).
+            // ffmpeg báo 401 = có thể sai mật khẩu/khoá tài khoản, nhưng Dahua cũng trả
+            // 401 khi đầu ghi bận hoặc đã chạm trần phiên. Hỏi thêm một câu Digest rồi
+            // mới tính là một lần sai: đếm nhầm sẽ cho cả lưới nghỉ 30 phút oan.
             let low = txt.to_lowercase();
             if low.contains("401") || low.contains("unauthorized") || low.contains("authorization failed") {
-                self.add_auth_strike(&store.id);
+                if crate::dahua::auth_state(store).await == crate::dahua::AuthState::Rejected {
+                    self.add_auth_strike(&store.id);
+                }
             }
         }
         None

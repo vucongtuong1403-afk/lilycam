@@ -133,6 +133,18 @@ pub struct Lark {
     dir_table: String,
     dir_at: Mutex<Option<Instant>>,
     options: Mutex<Option<(Instant, Value)>>,
+    /// Trạng thái lark-cli lần kiểm tra gần nhất — để giao diện cảnh báo sớm
+    /// thay vì chỉ hiện toast 2,6 giây rồi người dùng tưởng ảnh đã lên base.
+    health: Mutex<Health>,
+}
+
+/// Kết quả lần gọi lark-cli gần nhất.
+#[derive(Default)]
+struct Health {
+    checked: bool,
+    ok: bool,
+    msg: String,
+    at: Option<Instant>,
 }
 
 fn norm(s: &str) -> String {
@@ -241,6 +253,57 @@ impl Lark {
             dir_table: cfg.get("dir_table").and_then(|x| x.as_str()).unwrap_or(DEFAULT_DIR_TABLE).to_string(),
             dir_at: Mutex::new(None),
             options: Mutex::new(None),
+            health: Mutex::new(Health::default()),
+        }
+    }
+
+    /// Ghi lại kết quả gọi lark-cli để giao diện hiện cảnh báo thay vì im lặng.
+    pub fn note_health(&self, ok: bool, msg: &str) {
+        if let Ok(mut h) = self.health.lock() {
+            h.checked = true;
+            h.ok = ok;
+            h.msg = msg.to_string();
+            h.at = Some(Instant::now());
+        }
+    }
+
+    /// Trạng thái gửi ảnh: đã kiểm tra chưa, lark-cli có dùng được không, vì sao.
+    pub fn health(&self) -> Value {
+        let h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        json!({
+            "checked": h.checked,
+            "ok": h.ok,
+            "message": h.msg,
+            "ageSec": h.at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+        })
+    }
+
+    /// Hỏi lark-cli xem còn đăng nhập được không (rẻ: 1 record).
+    pub async fn check(&self) -> bool {
+        if !self.enabled {
+            self.note_health(false, "chưa cấu hình lark-cli");
+            return false;
+        }
+        let v = self.run(vec!["base".into(), "+record-list".into(), "--base-token".into(), self.base_token.clone(),
+            "--table-id".into(), self.table_id.clone(), "--limit".into(), "1".into(), "--format".into(), "json".into(),
+            "--as".into(), "user".into()], Duration::from_secs(60)).await;
+        match v {
+            Ok(v) if v.get("ok").and_then(|x| x.as_bool()) == Some(true) => {
+                self.note_health(true, "");
+                true
+            }
+            Ok(v) => {
+                let msg = v.get("error").and_then(|e| e.get("message").or_else(|| e.get("subtype")))
+                    .and_then(|m| m.as_str()).unwrap_or("không rõ").to_string();
+                println!("[lark] ⚠ lark-cli chưa đăng nhập ({msg}) — ảnh sẽ KHÔNG lên Giám sát tháng");
+                self.note_health(false, &msg);
+                false
+            }
+            Err(e) => {
+                println!("[lark] ⚠ lark-cli lỗi: {e} — ảnh sẽ KHÔNG lên Giám sát tháng");
+                self.note_health(false, &e);
+                false
+            }
         }
     }
 
@@ -283,18 +346,7 @@ impl Lark {
         if !self.enabled { return; }
         // kiểm tra sớm: lark-cli có đăng nhập được không (container chạy uid 1000
         // nên rất dễ mất ~/.lark-cli → chụp ảnh sẽ không lên base mà không báo gì)
-        let probe = self.run(vec!["base".into(), "+record-list".into(), "--base-token".into(), self.base_token.clone(),
-            "--table-id".into(), self.table_id.clone(), "--limit".into(), "1".into(), "--format".into(), "json".into(),
-            "--as".into(), "user".into()], Duration::from_secs(60)).await;
-        match probe {
-            Ok(v) if v.get("ok").and_then(|x| x.as_bool()) == Some(true) => {}
-            Ok(v) => {
-                let msg = v.get("error").and_then(|e| e.get("message").or_else(|| e.get("subtype")))
-                    .and_then(|m| m.as_str()).unwrap_or("không rõ");
-                println!("[lark] ⚠ lark-cli chưa đăng nhập ({msg}) — ảnh sẽ KHÔNG lên Giám sát tháng");
-            }
-            Err(e) => println!("[lark] ⚠ lark-cli lỗi: {e} — ảnh sẽ KHÔNG lên Giám sát tháng"),
-        }
+        self.check().await;
         self.learn_cht().await;
     }
 
@@ -478,7 +530,14 @@ impl Lark {
             "--table-id".into(), self.table_id.clone(), "--json".into(), format!("@{}", tmp.display()), "--as".into(), "user".into()],
             Duration::from_secs(90)).await;
         let _ = std::fs::remove_file(&tmp);
-        if let Err(e) = &res { println!("[capture] lark-cli lỗi: {e}"); }
+        if let Err(e) = &res {
+            println!("[capture] lark-cli lỗi: {e}");
+            self.note_health(false, e);
+        } else if let Ok(v) = &res {
+            if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                self.note_health(true, "");
+            }
+        }
         let record_id = res.as_ref().ok()
             .and_then(|v| v.get("data")).and_then(|d| d.get("record_id_list")).and_then(|l| l.as_array())
             .and_then(|l| l.first()).and_then(|x| x.as_str()).map(String::from);
@@ -494,6 +553,7 @@ impl Lark {
                     .and_then(|e| e.get("message").or_else(|| e.get("subtype")).and_then(|m| m.as_str()))
                     .unwrap_or("lark-cli không trả về record id");
                 println!("[capture] chưa gửi được Lark: {why}");
+                self.note_health(false, why);
                 return json!({ "ok": true, "saved": format!("{day}/{name}"), "week": week, "recordId": null,
                     "url": self.base_url.clone().map(|b| format!("{b}?table={}", self.table_id)),
                     "warning": format!("Chưa gửi được lên Lark ({why})") });

@@ -386,7 +386,9 @@ Báo cáo mới nhất: [docs/bao-cao-hieu-nang.md](docs/bao-cao-hieu-nang.md) �
 | Ảnh có giờ lệch | Giờ do đầu ghi đóng dấu (OSD), không phải của web — cần chỉnh đồng hồ trên đầu ghi |
 | Quên mật khẩu | `docker compose exec lilycam ./lilycam --reset-password` |
 | Chụp ảnh báo “Đã lưu ảnh nhưng chưa gửi được Lark” | Container chạy uid 1000 nên không đọc được `/root/.lark-cli`. Compose phải có `HOME: /app` và mount `~/.lark-cli:/app/.lark-cli`, `~/.local/share/lark-cli:/app/.local/share/lark-cli`. Kiểm tra: `docker exec lilycam /app/bin/lark-cli base +record-list --base-token … --table-id … --limit 1 --format json --as user` phải trả `"ok": true` |
-| Ảnh không lên base dù log không báo lỗi | Log có dòng `[lark] ⚠ lark-cli chưa đăng nhập …` khi khởi động — đăng nhập lại lark-cli rồi `docker compose restart` |
+| Ảnh không lên base dù log không báo lỗi | Từ 03/12/2026 giao diện có **banner đỏ** ngay dưới thanh tiêu đề khi lark-cli mất đăng nhập: “Ảnh chụp KHÔNG gửi được lên Giám sát tháng…” kèm nút **Cách sửa** / **Kiểm tra lại**. Server kiểm tra token lúc khởi động và mỗi 15 phút (`GET /api/capture/status` → `health`), nên không còn im lặng nữa |
+| Banner đỏ báo “lark-cli chưa đăng nhập” | Token Lark hết hạn hoặc keychain mất. Bấm **Cách sửa** để xem đúng 5 lệnh (`auth login --no-wait` → quét QR → `auth login --device-code` → `auth status` → **Kiểm tra lại**). Ảnh vẫn lưu trong `data/captures/` để gửi bù |
+| Ảnh đã chụp nhưng chưa lên base, muốn gửi bù | Ảnh nằm ở `data/captures/<ngày>/<cơ sở>-cam<kênh>-<giờ>.jpg` — sau khi đăng nhập lại Lark là gửi được ngay, không cần chụp lại |
 
 ---
 

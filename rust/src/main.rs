@@ -231,6 +231,17 @@ async fn main() {
     }
     spawn_thermal(app.clone());
     spawn_reaper(app.clone());
+    {
+        // lark-cli có thể mất token bất cứ lúc nào (keychain/uid, token hết hạn) →
+        // kiểm tra định kỳ để banner cảnh báo trên giao diện đúng, không im lặng.
+        let app = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(900)).await;
+                let _ = app.lark.check().await;
+            }
+        });
+    }
     let router = Router::new()
         .route("/api/health", get(api_health))
         .route("/api/login", post(api_login))
@@ -259,6 +270,7 @@ async fn main() {
         .route("/api/zones/{store}/{ch}", get(api_zone_get).post(api_zone_put))
         .route("/api/capture/status", get(api_capture_status))
         .route("/api/capture/options", get(api_capture_options))
+        .route("/api/capture/check", post(api_capture_check))
         .route("/api/capture", post(api_capture))
         .route("/hls/{profile}/{store}/{ch}/{file}", get(api_hls))
         .fallback(get(static_or_404))
@@ -755,7 +767,16 @@ async fn api_capture_status(State(app): State<Arc<App>>) -> Response {
         "week": lark::week_of_month(chrono_like_now()),
         "stores": app.lark.chat_count(),
         "base": app.lark.base_url,
+        // trạng thái lark-cli: để giao diện cảnh báo sớm "ảnh sẽ KHÔNG lên base"
+        "health": app.lark.health(),
     }))
+}
+
+/// Kiểm tra lại lark-cli theo yêu cầu (nút "Kiểm tra lại" trên banner cảnh báo).
+async fn api_capture_check(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(r) = need_user(&app, &headers) { return r; }
+    let ok = app.lark.check().await;
+    json_res(StatusCode::OK, json!({ "ok": ok, "health": app.lark.health() }))
 }
 
 fn chrono_like_now() -> lark::Dt { lark::Dt::now() }

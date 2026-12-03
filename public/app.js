@@ -55,14 +55,16 @@ async function api(path, opts = {}) {
 }
 
 let toastTimer;
-function toast(msg, bad = false) {
+function toast(msg, bad = false, ms = 2600) {
   const t = $('#toast');
   t.textContent = msg;
   t.classList.toggle('bad', bad);
   t.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
+  toastTimer = setTimeout(() => t.classList.remove('show'), ms);
 }
+/** Lỗi quan trọng (ảnh không lên base): giữ toast lâu hơn để kịp đọc. */
+function toastLong(msg, bad = true) { toast(msg, bad, 12000); }
 
 /* ------------------------------------------------------------------ */
 /* Đăng nhập                                                           */
@@ -1635,8 +1637,13 @@ async function submitCaptureDialog() {
     });
     if (!out || !out.ok) throw new Error((out && out.error) || 'Không gửi được ảnh');
     closeCaptureDialog();
-    if (out.warning) toast('Đã lưu ảnh nhưng chưa gửi được Lark: ' + out.warning, true);
-    else toast(`Đã gửi sự cố — Tuần ${out.week}`);
+    if (out.warning) {
+      // KHÔNG để người dùng tưởng đã gửi: toast dài hơn + banner cảnh báo đỏ trên đầu trang
+      toastLong('ẢNH CHƯA LÊN BASE — ' + out.warning, true);
+      renderLarkBar({ checked: true, ok: false, message: out.warning });
+    } else {
+      toast(`Đã gửi sự cố — Tuần ${out.week}`);
+    }
     if (out.url && tab) tab.location.href = out.url;
     else if (out.url) window.open(out.url, '_blank', 'noopener');
     else if (tab) tab.close();
@@ -2246,6 +2253,61 @@ window.addEventListener('hashchange', () => {
 });
 
 /* ------------------------------------------------------------------ */
+/* Cảnh báo Lark: ảnh chụp sẽ KHÔNG lên "Giám sát tháng"               */
+/* ------------------------------------------------------------------ */
+function renderLarkBar(h) {
+  const bar = $('#larkBar');
+  if (!bar) return;
+  const bad = h && h.checked && !h.ok;
+  bar.hidden = !bad;
+  if (bad) {
+    $('#larkBarText').textContent =
+      'Ảnh chụp KHÔNG gửi được lên "Giám sát tháng" — lark-cli chưa đăng nhập'
+      + (h.message ? ' (' + h.message + ')' : '') + '. Ảnh vẫn được lưu trên máy chủ.';
+    bar.dataset.why = h.message || '';
+  }
+  return bad;
+}
+
+async function refreshLarkStatus() {
+  try {
+    const st = await api('/api/capture/status');
+    renderLarkBar(st && st.health);
+    return st;
+  } catch { return null; }
+}
+
+$('#larkBarCheck').addEventListener('click', async () => {
+  const btn = $('#larkBarCheck');
+  btn.disabled = true;
+  btn.textContent = 'Đang kiểm tra…';
+  try {
+    const d = await api('/api/capture/check', { method: 'POST' });
+    renderLarkBar(d && d.health);
+    toast(d && d.ok ? 'Lark đã đăng nhập — gửi ảnh được' : 'Lark vẫn chưa đăng nhập', !(d && d.ok));
+  } catch (e) {
+    toast(e.message || 'Không kiểm tra được Lark', true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Kiểm tra lại';
+  }
+});
+
+$('#larkBarHelp').addEventListener('click', () => {
+  openDialog('Lark chưa đăng nhập — ảnh không lên Giám sát tháng', (b) => {
+    const ol = el('ol', 'lark-help');
+    for (const s of [
+      'Trên máy chủ, tạo mã đăng nhập: docker exec lilycam /app/bin/lark-cli auth login --domain base,im,drive --no-wait --json',
+      'Mở verification_url vừa in ra (hoặc quét QR) bằng tài khoản Lark của bạn.',
+      'Hoàn tất: docker exec lilycam /app/bin/lark-cli auth login --device-code "<mã>" --json',
+      'Kiểm tra: docker exec lilycam /app/bin/lark-cli auth status --json → user phải là "ready".',
+      'Bấm "Kiểm tra lại" ở thanh cảnh báo (không cần khởi động lại).',
+    ]) ol.append(el('li', null, s));
+    b.append(ol, el('p', null, 'Ảnh đã chụp vẫn nằm trong data/captures/ — có thể gửi bù lại sau khi đăng nhập.'));
+  }, async () => closeDialog(), 'Đóng');
+});
+
+/* ------------------------------------------------------------------ */
 /* Khởi động                                                           */
 /* ------------------------------------------------------------------ */
 document.querySelectorAll('#layoutPick button').forEach((b) => {
@@ -2257,6 +2319,8 @@ applyFit();
   try {
     const d = await api('/api/session');
     showApp(d.user);
+    refreshLarkStatus();
+    setInterval(refreshLarkStatus, 5 * 60e3); // token Lark có thể mất bất cứ lúc nào
     await loadStores();
     const id = decodeURIComponent(location.hash.slice(1));
     if (id && state.stores.some((s) => s.id === id)) selectStore(id);

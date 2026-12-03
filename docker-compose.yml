@@ -10,9 +10,10 @@ services:
     environment:
       TZ: Asia/Ho_Chi_Minh
       PORT: "8790"
-      # container chạy uid 1000 nên KHÔNG đọc được /root; đặt HOME=/app để
-      # lark-cli tìm thấy cấu hình ở /app/.lark-cli + /app/.local/share/lark-cli
-      HOME: /app
+      # lark-cli đọc trạng thái đăng nhập từ $HOME/.lark-cli + $HOME/.local/share/lark-cli.
+      # LilyCam dùng HOME RIÊNG (data/lark-home) để không giành refresh-token với các
+      # dự án khác trên cùng máy (checklist-report dùng ~/.lark-cli → token bị thu hồi).
+      HOME: /app/data/lark-home
       # trần phiên: đủ 10 ô lưới + 1 luồng xem + dự phòng. Đầy thì ô mới báo "Chưa có"
       # thay vì đuổi phiên vừa mở (trước đây đuổi–mở vòng tròn, 1.200 lần mở/3 giờ).
       MAX_STREAMS: "14"
@@ -52,5 +53,5 @@ services:
     volumes:
       - ./data:/app/data
       - ./public:/app/public   # sửa giao diện không cần build lại image
-      - ${HOME}/.lark-cli:/app/.lark-cli
-      - ${HOME}/.local/share/lark-cli:/app/.local/share/lark-cli
+      # KHÔNG mount ~/.lark-cli của host nữa: trạng thái Lark nằm trong ./data/lark-home
+      # (đã được ./data mount sẵn) nên chỉ LilyCam dùng, không đụng project khác.

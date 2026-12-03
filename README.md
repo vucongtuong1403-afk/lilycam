@@ -197,7 +197,19 @@ Phím tắt: `Z` kính lúp · `P` xem lại · `Space` tạm dừng/phát tiế
 ### Cấu hình nút Chụp ảnh (Lark "Giám sát tháng")
 
 `data/lark.json` giữ base/table/bảng trường; ảnh lưu ở `data/captures/YYYY-MM-DD/`.
-Việc ghi lên Lark dùng `bin/lark-cli` với tài khoản người dùng, nên cần cấp quyền **một lần**:
+Việc ghi lên Lark dùng `bin/lark-cli` với tài khoản người dùng, nên cần cấp quyền **một lần**.
+
+> **Trạng thái đăng nhập là RIÊNG của LilyCam.** Container chạy với `HOME=/app/data/lark-home`,
+> nên lark-cli đọc/ghi token ở `data/lark-home/.lark-cli` + `data/lark-home/.local/share/lark-cli`
+> (nằm trong volume `./data`, backup cùng dữ liệu). Compose **không** mount `~/.lark-cli` của máy:
+> nhiều project dùng chung một state thì refresh-token của nhau bị thu hồi và hay gặp lỗi 429
+> rate-limit. Đăng nhập lại cho LilyCam (sau khi đổi máy/volume) bằng:
+>
+> ```bash
+> docker exec lilycam /app/bin/lark-cli auth login --domain base,im,drive --no-wait --json
+> docker exec lilycam /app/bin/lark-cli auth login --device-code <device_code> --json
+> docker exec lilycam /app/bin/lark-cli auth status --json
+> ```
 
 ```bash
 bin/lark-cli auth login --scope "bitable:app base:record:create base:field:read drive:drive"
@@ -385,7 +397,7 @@ Báo cáo mới nhất: [docs/bao-cao-hieu-nang.md](docs/bao-cao-hieu-nang.md) �
 | Lưới 10 ô bị giật | Băng thông upload của cửa hàng không đủ 10 luồng — chọn 4 hoặc 6 ô |
 | Ảnh có giờ lệch | Giờ do đầu ghi đóng dấu (OSD), không phải của web — cần chỉnh đồng hồ trên đầu ghi |
 | Quên mật khẩu | `docker compose exec lilycam ./lilycam --reset-password` |
-| Chụp ảnh báo “Đã lưu ảnh nhưng chưa gửi được Lark” | Container chạy uid 1000 nên không đọc được `/root/.lark-cli`. Compose phải có `HOME: /app` và mount `~/.lark-cli:/app/.lark-cli`, `~/.local/share/lark-cli:/app/.local/share/lark-cli`. Kiểm tra: `docker exec lilycam /app/bin/lark-cli base +record-list --base-token … --table-id … --limit 1 --format json --as user` phải trả `"ok": true` |
+| Chụp ảnh báo “Đã lưu ảnh nhưng chưa gửi được Lark” | Compose phải có `HOME: /app/data/lark-home` (state RIÊNG của LilyCam, nằm trong `./data`) và **không** mount `~/.lark-cli` của máy — dùng chung state với project khác sẽ bị thu hồi refresh-token / lỗi 429. Kiểm tra: `docker exec -e HOME=/app/data/lark-home lilycam /app/bin/lark-cli base +record-list --base-token … --table-id … --limit 1 --format json --as user` phải trả `"ok": true` |
 | Ảnh không lên base dù log không báo lỗi | Từ 03/12/2026 giao diện có **banner đỏ** ngay dưới thanh tiêu đề khi lark-cli mất đăng nhập: “Ảnh chụp KHÔNG gửi được lên Giám sát tháng…” kèm nút **Cách sửa** / **Kiểm tra lại**. Server kiểm tra token lúc khởi động và mỗi 15 phút (`GET /api/capture/status` → `health`), nên không còn im lặng nữa |
 | Banner đỏ báo “lark-cli chưa đăng nhập” | Token Lark hết hạn hoặc keychain mất. Bấm **Cách sửa** để xem đúng 5 lệnh (`auth login --no-wait` → quét QR → `auth login --device-code` → `auth status` → **Kiểm tra lại**). Ảnh vẫn lưu trong `data/captures/` để gửi bù |
 | Ảnh đã chụp nhưng chưa lên base, muốn gửi bù | Ảnh nằm ở `data/captures/<ngày>/<cơ sở>-cam<kênh>-<giờ>.jpg` — sau khi đăng nhập lại Lark là gửi được ngay, không cần chụp lại |

@@ -155,6 +155,14 @@ async fn main() {
     let root = std::fs::canonicalize(&root).unwrap_or(root);
     let data = root.join("data");
     let public = root.join("public");
+    // lark-cli đọc/ghi trạng thái đăng nhập ở $HOME/.lark-cli và $HOME/.local/share/lark-cli.
+    // Docker đặt HOME=/app/data/lark-home (state riêng, không chung với project khác);
+    // tạo sẵn thư mục để lần đăng nhập đầu tiên trên máy mới không lỗi "permission denied".
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for d in [home.join(".lark-cli"), home.join(".local").join("share").join("lark-cli")] {
+            let _ = std::fs::create_dir_all(&d);
+        }
+    }
 
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && (args[1] == "--set-password" || args[1] == "--reset-password") {

@@ -514,6 +514,20 @@ async fn api_snap(State(app): State<Arc<App>>, headers: HeaderMap, Path((id, ch)
             None => return (StatusCode::NO_CONTENT, [(header::CACHE_CONTROL, "no-store")], Body::empty()).into_response(),
         }
     }
+    // pb=<epoch_sec>: ảnh từ bản ghi xem lại tại mốc đang chọn (không chụp realtime).
+    if let Some(pb_raw) = q.get("pb") {
+        let sec = match pb_raw.parse::<i64>() {
+            Ok(s) if s > 0 => s,
+            _ => return err_res(StatusCode::BAD_REQUEST, "Mốc xem lại không hợp lệ"),
+        };
+        return match app.hls.pb_frame(&store, ch, sec).await {
+            Ok(buf) => jpeg_response(buf),
+            Err(e) => {
+                println!("[snap] {}/{} không lấy được ảnh xem lại ({sec}): {e}", store.id, ch);
+                err_res(StatusCode::BAD_GATEWAY, &e)
+            }
+        };
+    }
     // hq=1: ảnh NÉT cho biên bản sự cố — lấy khung từ luồng chính qua ffmpeg.
     // snapshot.cgi của Dahua cố định 352x288 nên ảnh cũ nhoè khi phóng to.
     if q.get("hq").map(|v| v == "1").unwrap_or(false) {
@@ -636,6 +650,8 @@ async fn api_store_put(State(app): State<Arc<App>>, headers: HeaderMap, Path(id)
         }
         if let Ok(text) = serde_json::to_string_pretty(&doc) { let _ = std::fs::write(&path, text); }
     }
+    app.hls.clear_auth_fail(&s.id);
+    app.hls.unblock_store(&s.id);
     if let Ok(mut m) = app.overrides.lock() { m.insert(s.id.clone(), s); }
     json_res(StatusCode::OK, json!({ "ok": true }))
 }
@@ -1007,7 +1023,7 @@ fn spawn_health(app: Arc<App>) {
                 for s in chunk {
                     let ff = app.ffmpeg.clone();
                     let app_hls = app.hls.clone();
-                    let st = s.clone();
+                    let st = app.store(&s.id).unwrap_or_else(|| s.clone());
                     handles.push(tokio::spawn(async move {
                         // thử kênh đầu; nếu chết thử thêm 2 kênh kế (kênh 1 có thể bị tắt)
                         let list: Vec<u32> = st.channels.clone().unwrap_or_else(|| (1..=st.cameras.max(1)).collect());

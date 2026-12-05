@@ -173,3 +173,91 @@ pub async fn clip(
     if !status.success() || !out.exists() { return None; }
     Some(out)
 }
+
+/// Chụp MỘT khung hình từ bản ghi NetSDK tại mốc `start_sec` (độ phân giải gốc từ luồng DHAV).
+pub async fn pb_frame(
+    helper: &Path,
+    sdk_lib: &Path,
+    ffmpeg: &Path,
+    store: &crate::Store,
+    ch: u32,
+    start_sec: i64,
+    dir: &Path,
+) -> Result<Vec<u8>, String> {
+    if !helper.exists() || !ffmpeg.exists() {
+        return Err("Máy chủ thiếu helper/ffmpeg xem lại".into());
+    }
+    if store.host.trim().is_empty() {
+        return Err("Cơ sở chưa có địa chỉ".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("Không tạo được thư mục tạm: {e}"))?;
+    let end_sec = start_sec + 30;
+    let mut helper_child = Command::new(helper)
+        .args([
+            store.host.as_str(),
+            &store.sdk_port.max(1).to_string(),
+            &store.user,
+            &store.pass,
+            &sdk_channel(ch).to_string(),
+            &start_sec.to_string(),
+            &end_sec.to_string(),
+            "18",
+        ])
+        .env("PB_DLSTREAM", "1")
+        .env("PB_RAW", "1")
+        .env("LD_LIBRARY_PATH", sdk_lib)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Không chạy được helper xem lại: {e}"))?;
+    let helper_out = match helper_child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = helper_child.start_kill();
+            let _ = std::fs::remove_dir_all(dir);
+            return Err("Không đọc được luồng xem lại".into());
+        }
+    };
+
+    let out = dir.join("pb.jpg");
+    let mut ff = match Command::new(ffmpeg)
+        .args([
+            "-hide_banner", "-loglevel", "error",
+            "-f", "dhav", "-i", "pipe:0",
+            "-frames:v", "1",
+            "-vf", "unsharp=5:5:1.2:5:5:0.0",
+            "-q:v", "2",
+            "-y", out.to_str().unwrap_or("pb.jpg"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = helper_child.start_kill();
+            let _ = std::fs::remove_dir_all(dir);
+            return Err(format!("Không chạy được ffmpeg: {e}"));
+        }
+    };
+    if let Some(ff_in) = ff.stdin.take() {
+        pipe(helper_out, ff_in);
+    }
+
+    let waited = tokio::time::timeout(Duration::from_secs(22), ff.wait()).await;
+    let _ = helper_child.start_kill();
+    let _ = ff.start_kill();
+    let res = match waited {
+        Ok(Ok(st)) if st.success() => match std::fs::read(&out) {
+            Ok(b) if !b.is_empty() => Ok(b),
+            _ => Err("Khung hình xem lại rỗng".into()),
+        },
+        Ok(Ok(_)) => Err("Không có bản ghi tại mốc xem lại".into()),
+        Ok(Err(e)) => Err(format!("Lỗi đọc bản ghi: {e}")),
+        Err(_) => Err("Đầu ghi không trả khung xem lại trong 22 s".into()),
+    };
+    let _ = std::fs::remove_dir_all(dir);
+    res
+}

@@ -314,8 +314,8 @@ function startTile(s, ch, thumb, video) {
       liveSyncDurationCount: 2,
       // khi tụt lại sau live edge thì tăng tốc nhẹ để bắt kịp thay vì giật/khựng
       maxLiveSyncPlaybackRate: 1.5,
-      manifestLoadingTimeOut: 15000,
-      fragLoadingTimeOut: 15000,
+      manifestLoadingTimeOut: 30000,
+      fragLoadingTimeOut: 20000,
     });
     rec.hls = inst;
 
@@ -344,7 +344,7 @@ function startTile(s, ch, thumb, video) {
     rec.timer = setTimeout(() => {
       if (gen !== tileGen || started) return;
       fail('Kênh không có tín hiệu', true);
-    }, 15000);
+    }, 32000);
   };
 
   spin();
@@ -784,6 +784,19 @@ function fmtDT(ms) {
   const p = (n) => String(n).padStart(2, '0');
   return `${p(d.getHours())}:${p(d.getMinutes())} ${p(d.getDate())}/${p(d.getMonth() + 1)}`;
 }
+function fmtDTSec(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())} ${p(d.getDate())}/${p(d.getMonth() + 1)}`;
+}
+function currentPlaybackMs() {
+  if (!state.playback) return null;
+  const v = $('#playerVideo');
+  if (v && !v.hidden && state.pbStart && v.readyState >= 1) {
+    return Math.round((state.pbStart + v.currentTime) * 1000);
+  }
+  return state.pbCur || state.playback;
+}
 const fmtDate = (d) => {
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
@@ -1125,8 +1138,10 @@ function startHd(s, ch) {
         backBufferLength: 12,
         liveSyncDurationCount: 1,
         maxLiveSyncPlaybackRate: 1.5,
-        manifestLoadingTimeOut: 14000,
-        fragLoadingTimeOut: 14000,
+        // Server giữ yêu cầu playlist tới ~30 s khi đầu ghi chậm (179 Trâu Quỳ ~24 s):
+        // đặt thấp hơn sẽ báo "không mở được" trong khi máy chủ vẫn đang chờ hình.
+        manifestLoadingTimeOut: 34000,
+        fragLoadingTimeOut: 20000,
       });
       hlsPlayer = inst;
       inst.on(Hls.Events.MANIFEST_PARSED, () => { if (hlsPlayer === inst) video.play().catch(() => {}); });
@@ -1164,7 +1179,7 @@ function startHd(s, ch) {
 
     hdTimer = setTimeout(() => {
       if (video.readyState < 2) retryHd('Luồng chính quá chậm');
-    }, 15000);
+    }, 36000);
   }
 }
 
@@ -1456,12 +1471,39 @@ $('#pbLive').addEventListener('click', () => {
 
 $('#soundBtn').addEventListener('click', toggleSound);
 
-/* Lấy khung hình NÉT NHẤT cho ô đang xem.
-   Thứ tự: (1) khung từ luồng chính của đầu ghi — 1280x720…1920x1080, đúng thứ cần để
-   khoanh lỗi; (2) khung đang phát trên trình duyệt — chỉ 560–960 px vì lưới phải hạ độ
-   phân giải cho nhẹ CPU, chụp ra sẽ nhoè khi phóng to. */
+/* Lấy khung hình hiện tại từ thẻ <video> đang phát (dùng cho xem lại hoặc dự phòng live). */
+async function grabVideoFrame() {
+  const video = $('#playerVideo');
+  if (!video || video.hidden || !video.videoWidth) return null;
+  const cv = document.createElement('canvas');
+  cv.width = video.videoWidth;
+  cv.height = video.videoHeight;
+  cv.getContext('2d').drawImage(video, 0, 0, cv.width, cv.height);
+  const blob = await new Promise((res, rej) =>
+    cv.toBlob((b) => (b ? res(b) : rej(new Error('Không xuất được ảnh từ video'))), 'image/jpeg', 0.92));
+  return { blob, w: cv.width, h: cv.height };
+}
+
+/* Lấy khung hình cho ô đang xem:
+   - Khi đang XEM LẠI (state.playback): lấy đúng khung đang phát/tạm dừng trong #playerVideo
+     (chưa có khung thì hỏi /api/snap?pb=..., tuyệt đối không chụp nhầm ảnh realtime).
+   - Khi đang XEM TRỰC TIẾP: ưu tiên khung luồng chính từ đầu ghi (1280x720…1920x1080),
+     lỗi mới lùi về khung đang phát trên trình duyệt. */
 async function grabShot() {
   const { id, ch } = state.viewer;
+  const pbMs = currentPlaybackMs();
+  if (pbMs != null) {
+    const frame = await grabVideoFrame();
+    if (frame) return frame.blob;
+    if (id && ch) {
+      try {
+        return await grabShotOf(id, ch, Math.floor(pbMs / 1000));
+      } catch (e) {
+        throw new Error(e.message || 'Chưa có khung hình xem lại — đợi video phát rồi chụp lại');
+      }
+    }
+    throw new Error('Chưa có khung hình xem lại — đợi video phát rồi chụp lại');
+  }
   let why = '';
   if (id && ch) {
     try {
@@ -1470,16 +1512,11 @@ async function grabShot() {
       why = e.message || 'đầu ghi không trả khung hình nét';
     }
   }
-  const video = $('#playerVideo');
-  if (video && !video.hidden && video.videoWidth) {
-    const cv = document.createElement('canvas');
-    cv.width = video.videoWidth;
-    cv.height = video.videoHeight;
-    cv.getContext('2d').drawImage(video, 0, 0, cv.width, cv.height);
-    const blob = await new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.92));
+  const frame = await grabVideoFrame();
+  if (frame) {
     // Lưới camera phát ở 560–960 px nên khung này nhoè hơn luồng chính — nói rõ.
-    toast(`Ảnh tạm ${cv.width}x${cv.height}px (${why}) — chụp lại sau vài giây để lấy nét`, true, 6000);
-    return blob;
+    toast(`Ảnh tạm ${frame.w}x${frame.h}px (${why}) — chụp lại sau vài giây để lấy nét`, true, 6000);
+    return frame.blob;
   }
   throw new Error(why || 'Chưa có khung hình để chụp');
 }
@@ -1511,7 +1548,7 @@ async function saveShot() {
 /* Mỗi lần chụp là một "góc": ảnh + nét vẽ riêng. Góc 0 là ảnh chính (ô đang xem),
    các góc phụ lấy từ ô camera khác của cùng cơ sở. Nét vẽ lưu theo toạ độ chuẩn hoá 0..1
    nên ảnh góc phụ có kích thước khác vẫn khoanh đúng chỗ. */
-const capState = { shots: [], active: 0, img: null, shapes: [], tool: 'rect', drag: null, store: null, ch: null, options: null };
+const capState = { shots: [], active: 0, img: null, shapes: [], tool: 'rect', drag: null, store: null, ch: null, pbMs: null, pbSec: null, options: null };
 
 function capCanvasEl() { return $('#capCanvas'); }
 function capCur() { return capState.shots[capState.active] || null; }
@@ -1591,7 +1628,7 @@ async function capSetActive(i) {
   }
   // Ảnh nhoè = phải lùi về snapshot.cgi (352x288) hoặc chỉ có luồng phụ: nói rõ để
   // người dùng biết mà chụp lại, thay vì lặng lẽ đính ảnh mờ vào biên bản.
-  if (shot.img.naturalWidth && shot.img.naturalWidth < 900 && !shot.warned) {
+  if (!capState.pbSec && shot.img.naturalWidth && shot.img.naturalWidth < 900 && !shot.warned) {
     shot.warned = true;
     toast(`CAM ${shot.ch}: ảnh chỉ ${shot.img.naturalWidth}px — đầu ghi chưa trả luồng chính`, true, 6000);
   }
@@ -1692,11 +1729,14 @@ function capUsedCh() {
 }
 
 /* Tải ảnh xem trước cho một ô; lỗi thì trả null để ô hiện "không có tín hiệu". */
-async function capPickThumb(storeId, ch, force) {
-  const key = storeId + ':' + ch;
+async function capPickThumb(storeId, ch, force, pbSec = null) {
+  const key = `${storeId}:${ch}:${pbSec ?? 'live'}`;
   if (!force && capPickCache.has(key)) return capPickCache.get(key);
   try {
-    const res = await fetch(`/api/snap/${encodeURIComponent(storeId)}/${ch}?t=${Date.now()}`, { credentials: 'same-origin' });
+    const snapUrl = pbSec != null
+      ? `/api/snap/${encodeURIComponent(storeId)}/${ch}?pb=${pbSec}&t=${Date.now()}`
+      : `/api/snap/${encodeURIComponent(storeId)}/${ch}?t=${Date.now()}`;
+    const res = await fetch(snapUrl, { credentials: 'same-origin' });
     if (!res.ok) return null;
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
@@ -1720,6 +1760,7 @@ async function capRenderPick(force) {
   const grid = $('#capPickGrid');
   if (!grid) return;
   const gen = ++capPickGen;
+  const pbSec = capState.pbSec;
   const s = state.stores.find((x) => x.id === capState.store) || {};
   const used = capUsedCh();
   const list = camList(s).filter((c) => !used.has(c));
@@ -1732,6 +1773,7 @@ async function capRenderPick(force) {
     $('#capPickAdd').disabled = true;
     return;
   }
+  const tasks = [];
   for (const ch of list) {
     const cell = document.createElement('div');
     cell.className = 'cap-pick-cell is-busy';
@@ -1743,7 +1785,7 @@ async function capRenderPick(force) {
     name.textContent = 'CAM ' + ch;
     cell.append(cv, name);
     cell.addEventListener('click', () => {
-      if (cell.classList.contains('is-busy')) return;
+      if (pbSec == null && cell.classList.contains('is-busy')) return;
       if (capPickSel.has(ch)) capPickSel.delete(ch);
       else capPickSel.add(ch);
       cell.classList.toggle('is-on', capPickSel.has(ch));
@@ -1756,19 +1798,27 @@ async function capRenderPick(force) {
       capPickSyncButton();
     });
     grid.append(cell);
-    const data = await capPickThumb(capState.store, ch, force);
-    if (gen !== capPickGen) return; // lượt vẽ mới đã thay thế
-    cell.classList.remove('is-busy');
-    if (data) {
-      const img = new Image();
-      await new Promise((ok) => { img.onload = ok; img.onerror = ok; img.src = data; });
-      const c2 = cv.getContext('2d');
-      c2.drawImage(img, 0, 0, cv.width, cv.height);
-    } else {
-      name.textContent = 'CAM ' + ch + ' · không tín hiệu';
-    }
+    tasks.push({ ch, cell, cv, name });
   }
-  capPickSyncButton();
+  const workers = Array.from({ length: pbSec != null ? 2 : 1 }, async () => {
+    while (tasks.length) {
+      if (gen !== capPickGen) return;
+      const item = tasks.shift();
+      if (!item) break;
+      const data = await capPickThumb(capState.store, item.ch, force, pbSec);
+      if (gen !== capPickGen) return;
+      item.cell.classList.remove('is-busy');
+      if (data) {
+        const img = new Image();
+        await new Promise((ok) => { img.onload = ok; img.onerror = ok; img.src = data; });
+        item.cv.getContext('2d').drawImage(img, 0, 0, item.cv.width, item.cv.height);
+      } else {
+        item.name.textContent = `CAM ${item.ch} · ${pbSec != null ? 'không có bản ghi' : 'không tín hiệu'}`;
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (gen === capPickGen) capPickSyncButton();
 }
 
 function capPickSyncButton() {
@@ -1797,10 +1847,11 @@ async function capConfirmPick() {
   const picked = [...capPickSel];
   add.disabled = true;
   add.textContent = 'Đang chụp…';
+  if (capState.pbSec != null) toast('Đang lấy ảnh xem lại cho các góc đã chọn…', false, 6000);
   let ok = 0;
   for (const ch of picked) {
     try {
-      const blob = await grabShotOf(capState.store, ch);
+      const blob = await grabShotOf(capState.store, ch, capState.pbSec);
       capState.shots.push({ ch, blob, img: null, shapes: [] });
       // nạp ảnh ngay cho từng góc: lúc gửi cần shot.img để vẽ nét
       await capSetActive(capState.shots.length - 1);
@@ -1827,12 +1878,32 @@ function capFillExtraCh(s) {
 }
 
 /* Chụp khung hình NÉT của một ô camera bất kỳ trong cùng cơ sở.
-   hq=1 lấy khung từ luồng chính (1280x720–1920x1080); /cgi-bin/snapshot.cgi của Dahua
-   chỉ trả 352x288 nên ảnh ghi nhận cũ bị nhoè khi phóng to. Lấy nét thất bại thì vẫn
-   lùi về ảnh snapshot để không mất biên bản, nhưng `capSetActive` sẽ cảnh báo rõ. */
-async function grabShotOf(storeId, ch) {
+   Khi có `pbSec`, chỉ lấy khung từ bản ghi xem lại tại mốc đó (không lùi về realtime).
+   Khi xem trực tiếp: hq=1 lấy khung từ luồng chính (1280x720–1920x1080); lỗi thì lùi về snapshot.cgi. */
+async function grabShotOf(storeId, ch, pbSec = null) {
   const base = `/api/snap/${encodeURIComponent(storeId)}/${ch}`;
   let why = '';
+  if (pbSec != null) {
+    for (let i = 0; i < 2; i++) {
+      let res = null;
+      try {
+        res = await fetch(`${base}?pb=${pbSec}&t=${Date.now()}`, { credentials: 'same-origin' });
+      } catch (e) {
+        why = e.message || 'mất kết nối';
+      }
+      if (res && res.ok) return res.blob();
+      if (res) {
+        try {
+          const j = await res.json();
+          why = j.error || `máy chủ trả HTTP ${res.status}`;
+        } catch {
+          why = res.status === 502 ? 'không có bản ghi tại mốc xem lại' : `máy chủ trả HTTP ${res.status}`;
+        }
+      }
+      if (i === 0) await new Promise((r) => setTimeout(r, 700));
+    }
+    throw new Error(`CAM ${ch}: ${why || 'không lấy được khung xem lại'}`);
+  }
   // 3 lượt: đầu ghi chậm (287 Nguyễn Trãi ~13–20 s) có thể chưa kịp trả khung đầu.
   for (let i = 0; i < 3; i++) {
     let res = null;
@@ -1853,13 +1924,15 @@ async function grabShotOf(storeId, ch) {
   throw new Error(`CAM ${ch}: ${why || 'không lấy được khung hình'} — thử lại sau vài giây`);
 }
 
-async function openCaptureDialog(s, ch, blob) {
+async function openCaptureDialog(s, ch, blob, pbMs = null) {
   capState.shots = [{ ch, blob, img: null, shapes: [] }];
   capState.active = 0;
   capState.drag = null;
   capState.tool = 'rect';
   capState.store = s.id;
   capState.ch = ch;
+  capState.pbMs = pbMs;
+  capState.pbSec = pbMs != null ? Math.floor(pbMs / 1000) : null;
   document.querySelectorAll('#capDialog .cap-tools [data-tool]').forEach((b) => {
     b.classList.toggle('is-active', b.dataset.tool === 'rect');
   });
@@ -1867,7 +1940,17 @@ async function openCaptureDialog(s, ch, blob) {
   // cuộn về đầu để thấy ngay ảnh + thanh công cụ (nếu lần trước người dùng cuộn xuống)
   const body = document.querySelector('#capDialog .cap-body');
   if (body) body.scrollTop = 0;
-  $('#capWhere').textContent = s.name + ' · CAM ' + ch;
+  $('#capWhere').textContent = pbMs != null
+    ? `${s.name} · CAM ${ch} · Xem lại ${fmtDTSec(pbMs)}`
+    : `${s.name} · CAM ${ch}`;
+  const pickHint = $('#capPickHint');
+  if (pickHint) {
+    pickHint.textContent = pbMs != null
+      ? `Bấm ô để chọn góc tại mốc xem lại ${fmtDTSec(pbMs)}`
+      : 'Bấm ô để chọn (chọn được nhiều ô)';
+  }
+  const pickBox = $('#capPick');
+  if (pickBox) pickBox.hidden = true;
   $('#capDialog').hidden = false;
   capFillExtraCh(s);
   await capSetActive(0);
@@ -1879,9 +1962,13 @@ function closeCaptureDialog() {
   // Xoá luôn thumbnail của lần chụp trước, tránh mở hộp thoại mới mà thấy ảnh cũ.
   const box = $('#capThumbs');
   if (box) box.textContent = '';
+  const pickBox = $('#capPick');
+  if (pickBox) pickBox.hidden = true;
   capState.shots = [];
   capState.active = 0;
   capState.drag = null;
+  capState.pbMs = null;
+  capState.pbSec = null;
 }
 
 /* Vẽ nét của từng góc lên đúng ảnh gốc của góc đó rồi xuất JPEG. */
@@ -1950,13 +2037,13 @@ async function captureShot() {
   const btn = $('#captureBtn');
   if (btn && btn.disabled) return;
   if (btn) { btn.disabled = true; btn.classList.add('is-busy'); }
-  // Lấy khung từ luồng chính mất 2–3 s (287 Nguyễn Trãi tới ~20 s) — báo để không
-  // tưởng nút bị treo.
-  toast('Đang lấy ảnh nét từ đầu ghi…', false, 6000);
+  const pbMs = currentPlaybackMs();
+  // Lấy khung từ luồng chính mất 2–3 s (287 Nguyễn Trãi tới ~20 s) — báo khi xem live.
+  if (pbMs == null) toast('Đang lấy ảnh nét từ đầu ghi…', false, 6000);
   try {
     const blob = await grabShot();
     const s = state.stores.find((x) => x.id === id);
-    await openCaptureDialog(s || { id, name: id }, ch, blob);
+    await openCaptureDialog(s || { id, name: id }, ch, blob, pbMs);
   } catch (e) {
     toast(e.message || 'Không chụp được ảnh', true);
   } finally {

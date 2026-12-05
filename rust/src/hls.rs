@@ -176,6 +176,8 @@ pub struct Hls {
     /// Giới hạn số ffmpeg chụp ảnh nét chạy song song: mỗi lượt mở thêm một kết nối
     /// RTSP tới đầu ghi nên không được thả không giới hạn.
     hq_slots: tokio::sync::Semaphore,
+    /// Giới hạn số kết nối NetSDK chụp khung xem lại (`pb_frame`) chạy song song.
+    pb_slots: tokio::sync::Semaphore,
 }
 
 /// Tạo (hoặc dùng lại) thư mục ghi được dưới base; không ghi được thì thử tên khác.
@@ -241,7 +243,8 @@ impl Hls {
             sub: Mutex::new(HashMap::new()), deep: Mutex::new(HashMap::new()), offline: Mutex::new(HashMap::new()),
             auth_fail: Mutex::new(HashMap::new()), auth_strikes: Mutex::new(HashMap::new()),
             alive_ch: Mutex::new(HashMap::new()),
-            hq_slots: tokio::sync::Semaphore::new(4) }
+            hq_slots: tokio::sync::Semaphore::new(4),
+            pb_slots: tokio::sync::Semaphore::new(2) }
     }
 
     /// Chụp MỘT khung hình NÉT từ RTSP để đính vào biên bản sự cố.
@@ -303,6 +306,14 @@ impl Hls {
         }
         let _ = std::fs::remove_dir_all(&dir);
         Err(last_err)
+    }
+
+    /// Chụp MỘT khung hình từ bản ghi xem lại tại mốc `start_sec` (epoch giây).
+    pub async fn pb_frame(&self, store: &Store, ch: u32, start_sec: i64) -> Result<Vec<u8>, String> {
+        let _permit = self.pb_slots.acquire().await.map_err(|e| e.to_string())?;
+        if !self.enabled { return Err("Máy chủ thiếu ffmpeg".into()); }
+        let dir = self.base.join(format!("pbf-{}-{}-{}", store.id, ch, crate::auth::now_ms()));
+        crate::netsdk::pb_frame(&self.helper, &self.sdk_lib, &self.ffmpeg, store, ch, start_sec, &dir).await
     }
 
     /// Phát lại bản ghi qua NetSDK (hồ sơ pbNNN).
@@ -452,7 +463,7 @@ impl Hls {
         // chậm (vd 308 Võ Văn Ngân cần ~15 s để ra m3u8 đầu) luôn bị 404 oan.
         // Nếu ffmpeg CHẾT SỚM (DESCRIBE bị từ chối, "Invalid data found"…) thì mở lại ngay
         // một lần — nhiều đầu ghi Dahua chỉ từ chối lần mở đầu tiên rồi lần sau vào được.
-        const BUDGET: u32 = 133;
+        const BUDGET: u32 = 200;
         let mut waited = 0u32;
         // 0 = luồng chính, 1 = đọc sâu hơn, 2 = luồng phụ. Mỗi bậc chỉ thử một lần.
         let mut stage: u8 = 0;
@@ -461,9 +472,28 @@ impl Hls {
         let default_sub = u8::from(profile_of(profile).map(|p| p.sub).unwrap_or(false));
         let mut dir;
         loop {
+            // Khoá này vừa bị đuổi vì chạm trần phiên: chờ hết giãn cách rồi mở lại thay vì
+            // trả 404 ngay — trình duyệt coi 404 là lỗi fatal nên báo "không mở được luồng chính"
+            // dù camera vẫn sống. Đây là nguồn báo oan lớn nhất khi mở nhiều cơ sở liền nhau.
+            if let Some(rem) = self.evict_remaining(&key) {
+                let ms = rem.as_millis().min(12_000) as u64;
+                println!("[hls] {key} vừa bị đuổi — chờ {ms} ms rồi mở lại");
+                tokio::time::sleep(Duration::from_millis(ms + 100)).await;
+            }
             self.probing.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), Instant::now());
-            let opened = self.ensure(store, ch, profile, &key).await;
-            self.probing.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            // Chạm trần phiên mà mọi phiên đều mới: chờ một nhịp ngắn để có chỗ, thay vì
+            // trả 404 ngay (trình duyệt coi đó là lỗi fatal và báo "không mở được luồng chính").
+            let mut tries = 0u32;
+            let opened = loop {
+                let o = self.ensure(store, ch, profile, &key).await;
+                self.probing.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                // Chỉ chờ khi nghẽn vì hết chỗ. Khoá đang bị tạm khoá/hết backoff thì
+                // trả ngay để không bắt người dùng đợi vô ích.
+                let full = self.count() >= self.max;
+                if o.is_some() || !full || tries >= 32 { break o; }
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            };
             dir = match opened { Some(d) => d, None => return None };
             let path = dir.join(file);
             let mut dead = false;
@@ -569,6 +599,14 @@ impl Hls {
         dead
     }
 
+    /// Thời gian còn phải chờ trước khi được mở lại một khoá vừa bị đuổi vì chạm trần phiên.
+    fn evict_remaining(&self, key: &str) -> Option<Duration> {
+        let now = Instant::now();
+        let mut ev = self.evict_at.lock().unwrap_or_else(|e| e.into_inner());
+        ev.retain(|_, t| now.duration_since(*t) < EVICT_COOLDOWN);
+        ev.get(key).map(|t| EVICT_COOLDOWN.saturating_sub(now.duration_since(*t)))
+    }
+
     async fn ensure(&self, store: &Store, ch: u32, profile: &str, key: &str) -> Option<PathBuf> {
         if !self.enabled { return None; }
         let p = profile_of(profile)?;
@@ -617,10 +655,21 @@ impl Hls {
             let candidates: Vec<(&String, &Session)> = m.iter()
                 .filter(|(k, s)| !probing.contains(k) && now.duration_since(s.last) > fresh)
                 .collect();
+            // Thứ tự ưu tiên đuổi: (0) phiên của cơ sở khác, (1) ô lưới (rẻ, mở lại nhanh),
+            // rồi mới tới phiên cũ nhất. Người dùng đang xem luồng chính của cửa hàng này
+            // nên không được lấy mất phiên HD của họ để giữ một ô lưới bé xíu.
+            let rank = |k: &String| -> u8 {
+                let other_store = !k.starts_with(&cur_store);
+                let grid = !k.ends_with("-hd");
+                match (other_store, grid) {
+                    (true, true) => 0,
+                    (true, false) => 1,
+                    (false, true) => 2,
+                    (false, false) => 3,
+                }
+            };
             let pick = candidates.iter()
-                .filter(|(k, _)| !k.starts_with(&cur_store))
-                .min_by_key(|(_, s)| s.last)
-                .or_else(|| candidates.iter().min_by_key(|(_, s)| s.last))
+                .min_by_key(|(k, s)| (rank(k), s.last))
                 .map(|(k, _)| (*k).clone());
             match pick {
                 Some(victim) => {
